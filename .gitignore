@@ -1,0 +1,18 @@
+# Rust
+target/
+Cargo.lock
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project specific - keep images but ignore other large files
+# (assets/image/ is kept for README screenshots)
