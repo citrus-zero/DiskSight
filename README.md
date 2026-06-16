@@ -81,6 +81,42 @@ DiskSight 是一款高性能的磁盘空间可视化分析工具，专为 Window
 - 支持复杂的布尔逻辑和字段过滤
 - 实时索引和增量更新
 
+#### 搜索语法示例
+
+| 语法 | 说明 |
+|------|------|
+| `report` | 关键词搜索（匹配文件名或路径） |
+| `name:report` | 按文件名包含匹配 |
+| `path:Downloads` | 按路径包含匹配 |
+| `ext:mp4` | 按扩展名匹配（支持 `ext:(jpg png webp)` 多值列表） |
+| `size>100MB` | 按大小比较（支持 `> >= < <=`） |
+| `size:100MB..1GB` | 按大小范围筛选（支持 `..` 开/闭区间） |
+| `modified>=2025-01-01` | 按修改时间比较 |
+| `modified:today` | 相对时间：`today` / `yesterday` / `this-week` / `last-week` / `this-month` / `last-month` / `this-year` / `last-year` |
+| `modified:within(7d)` | 最近 N 天内（支持 `s/m/h/d/w/mo/y`） |
+| `modified:older_than(30d)` | 超过 N 天前 |
+| `category:Media` | 按一级分类匹配 |
+| `type:video` | 按二级类型匹配（`video` / `image` / `audio` / `pdf` / `code`） |
+| `usage:DevDependency` | 按用途分类匹配 |
+| `is:file` / `is:dir` | 文件类型筛选 |
+| `is:hidden` / `is:system` / `is:readonly` | 文件属性筛选 |
+| `is:large`（≥100MB） / `is:huge`（≥1GB） / `is:empty` | 大小快捷标签 |
+| `is:cleanable` | 可清理文件（缓存/临时文件/构建产物等） |
+| `is:unknown` / `is:noext` | 未知类型 / 无扩展名 |
+| `drive:C` | 按盘符筛选 |
+| `depth<=3` | 按目录深度筛选 |
+| `(ext:mp4 OR ext:mkv) size>500MB` | 布尔逻辑：`AND` / `OR` / `NOT` / `-` 取反 / `()` 分组 |
+| `sort:size desc` | 排序（支持 `asc` / `desc`，默认按字段决定） |
+| `limit:100` | 限制结果数量 |
+
+完整示例：
+
+```text
+category:Media size>100MB sort:size desc limit:50
+(ext:mp4 OR ext:mkv) size>1GB NOT path:Temp
+path:node_modules is:cleanable sort:size desc
+```
+
 ### 文件分类
 
 - 按文件扩展名自动分类到预定义类别
