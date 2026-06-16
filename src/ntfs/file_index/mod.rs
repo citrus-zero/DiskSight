@@ -13,15 +13,15 @@ use std::sync::Arc;
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 
-pub(crate) struct FileIndex {
-    pub(crate) parent: Vec<FileId>,
-    pub(crate) parent_valid: Vec<bool>,
-    pub(crate) name_ids: Vec<NameId>,
-    pub(crate) is_dir: Vec<bool>,
-    pub(crate) mft_ids: Vec<u64>,
-    pub(crate) dir_alias_offsets: Vec<u32>,
-    pub(crate) dir_aliases: Vec<FileId>,
-    pub(crate) file_count: u32,
+pub struct FileIndex {
+    pub parent: Vec<FileId>,
+    pub parent_valid: Vec<bool>,
+    pub name_ids: Vec<NameId>,
+    pub is_dir: Vec<bool>,
+    pub mft_ids: Vec<u64>,
+    pub dir_alias_offsets: Vec<u32>,
+    pub dir_aliases: Vec<FileId>,
+    pub file_count: u32,
     root_file_id: Option<FileId>,
     volume_root_display_size: Option<u64>,
     modified: Vec<u32>,

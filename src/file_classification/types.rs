@@ -126,6 +126,35 @@ pub struct PathRule {
     pub confidence_boost: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ContextRule {
+    pub ext: &'static str,
+    pub patterns: &'static [&'static str],
+    pub category: CategoryId,
+    pub group: CategoryId,
+    pub family: CategoryId,
+    pub category_name: &'static str,
+    pub group_name: &'static str,
+    pub family_name: &'static str,
+    pub primary: PrimaryClass,
+    pub confidence: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SafetyLevel {
+    Safe,
+    Ask,
+    Warn,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SafetyRule {
+    pub pattern: &'static str,
+    pub level: SafetyLevel,
+    pub description: &'static str,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CategoryStats {
     pub file_count: u64,

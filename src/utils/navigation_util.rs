@@ -67,7 +67,12 @@ pub(crate) fn location_for_open_item(
 }
 
 pub(crate) fn file_tree_row_hover_item(row: &FileTreeRow) -> TreemapItem {
-    let mut item = TreemapItem::new(row.path.clone(), row.name.clone(), row.size);
+    let key = row
+        .node_ref
+        .map(TreemapItem::key_for_node_ref)
+        .unwrap_or_else(|| row.path.clone());
+    let mut item = TreemapItem::new(key, row.name.clone(), row.size);
+    item.node_ref = row.node_ref;
     item.path = row.path.clone();
     item.is_dir = row.is_dir;
     item.is_metadata = row.is_metadata;
@@ -168,6 +173,7 @@ mod tests {
     #[test]
     fn file_tree_row_hover_item_matches_treemap_hover_fields() {
         let row = FileTreeRow {
+            node_ref: None,
             name: "docs".to_string(),
             path: r"C:\root\docs".to_string(),
             size: 42,

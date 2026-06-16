@@ -81,9 +81,9 @@ pub const FAMILY_BACKUP: CategoryId = CategoryId(10026);
 pub const FAMILY_LOG: CategoryId = CategoryId(10027);
 pub const FAMILY_UNKNOWN: CategoryId = CategoryId(10028);
 pub const FAMILY_NO_EXTENSION: CategoryId = CategoryId(10029);
-
 pub const EXT_DYNAMIC: CategoryId = CategoryId(50_000);
 
+/// 扩展名规则
 macro_rules! rule {
     ($ext:literal, $cat:ident, $group:ident, $family:ident, $cat_name:literal, $group_name:literal, $family_name:literal, $primary:ident, $confidence:literal) => {
         ExtensionRule {
@@ -101,6 +101,7 @@ macro_rules! rule {
     };
 }
 
+/// 文件名规则
 macro_rules! name_rule {
     ($cat:ident, $group:ident, $family:ident, $cat_name:literal, $group_name:literal, $family_name:literal, $ext_name:literal, $primary:ident, $confidence:literal) => {
         FileNameRule {
@@ -118,6 +119,7 @@ macro_rules! name_rule {
     };
 }
 
+/// 扩展名规则
 pub static EXT_RULES: phf::Map<&'static str, ExtensionRule> = phf_map! {
     "jpg" => rule!("jpg", CAT_MEDIA, GROUP_IMAGE, FAMILY_RASTER_IMAGE, "Media", "Image", "RasterImage", Media, 95),
     "jpeg" => rule!("jpeg", CAT_MEDIA, GROUP_IMAGE, FAMILY_RASTER_IMAGE, "Media", "Image", "RasterImage", Media, 95),
@@ -249,6 +251,7 @@ pub static EXT_RULES: phf::Map<&'static str, ExtensionRule> = phf_map! {
     "o" => rule!("o", CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildArtifact", "BuildArtifact", Code, 70),
     "a" => rule!("a", CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildArtifact", "BuildArtifact", Code, 70),
     "lib" => rule!("lib", CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildArtifact", "BuildArtifact", Code, 75),
+    "rlib" => rule!("rlib", CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildArtifact", "BuildArtifact", Code, 80),
     "pdb" => rule!("pdb", CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildArtifact", "BuildArtifact", Code, 75),
     "class" => rule!("class", CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildArtifact", "BuildArtifact", Code, 75),
     "jar" => rule!("jar", CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildArtifact", "BuildArtifact", Code, 80),
@@ -395,6 +398,84 @@ pub static EXT_RULES: phf::Map<&'static str, ExtensionRule> = phf_map! {
     "uasset" => rule!("uasset", CAT_GAME, GROUP_GAME, FAMILY_GAME, "Game", "Unreal", "Unreal", Game, 85),
     "umap" => rule!("umap", CAT_GAME, GROUP_GAME, FAMILY_GAME, "Game", "Unreal", "Unreal", Game, 85),
     "uproject" => rule!("uproject", CAT_GAME, GROUP_GAME, FAMILY_GAME, "Game", "Unreal", "Unreal", Game, 85),
+    // 图片 RAW 格式
+    "cr2" => rule!("cr2", CAT_MEDIA, GROUP_IMAGE, FAMILY_RASTER_IMAGE, "Media", "Image", "RasterImage", Media, 90),
+    "cr3" => rule!("cr3", CAT_MEDIA, GROUP_IMAGE, FAMILY_RASTER_IMAGE, "Media", "Image", "RasterImage", Media, 90),
+    "nef" => rule!("nef", CAT_MEDIA, GROUP_IMAGE, FAMILY_RASTER_IMAGE, "Media", "Image", "RasterImage", Media, 90),
+    "arw" => rule!("arw", CAT_MEDIA, GROUP_IMAGE, FAMILY_RASTER_IMAGE, "Media", "Image", "RasterImage", Media, 90),
+    "dng" => rule!("dng", CAT_MEDIA, GROUP_IMAGE, FAMILY_RASTER_IMAGE, "Media", "Image", "RasterImage", Media, 90),
+    "raf" => rule!("raf", CAT_MEDIA, GROUP_IMAGE, FAMILY_RASTER_IMAGE, "Media", "Image", "RasterImage", Media, 90),
+    "rw2" => rule!("rw2", CAT_MEDIA, GROUP_IMAGE, FAMILY_RASTER_IMAGE, "Media", "Image", "RasterImage", Media, 90),
+    "orf" => rule!("orf", CAT_MEDIA, GROUP_IMAGE, FAMILY_RASTER_IMAGE, "Media", "Image", "RasterImage", Media, 90),
+    // 额外视频格式
+    "mpg" => rule!("mpg", CAT_MEDIA, GROUP_VIDEO, FAMILY_COMMON_VIDEO, "Media", "Video", "CommonVideo", Media, 85),
+    "mpeg" => rule!("mpeg", CAT_MEDIA, GROUP_VIDEO, FAMILY_COMMON_VIDEO, "Media", "Video", "CommonVideo", Media, 85),
+    "3gp" => rule!("3gp", CAT_MEDIA, GROUP_VIDEO, FAMILY_COMMON_VIDEO, "Media", "Video", "CommonVideo", Media, 80),
+    "3g2" => rule!("3g2", CAT_MEDIA, GROUP_VIDEO, FAMILY_COMMON_VIDEO, "Media", "Video", "CommonVideo", Media, 80),
+    "ogv" => rule!("ogv", CAT_MEDIA, GROUP_VIDEO, FAMILY_COMMON_VIDEO, "Media", "Video", "CommonVideo", Media, 80),
+    "rm" => rule!("rm", CAT_MEDIA, GROUP_VIDEO, FAMILY_COMMON_VIDEO, "Media", "Video", "CommonVideo", Media, 70),
+    "rmvb" => rule!("rmvb", CAT_MEDIA, GROUP_VIDEO, FAMILY_COMMON_VIDEO, "Media", "Video", "CommonVideo", Media, 70),
+    "f4v" => rule!("f4v", CAT_MEDIA, GROUP_VIDEO, FAMILY_COMMON_VIDEO, "Media", "Video", "CommonVideo", Media, 75),
+    // 文档/办公格式
+    "pages" => rule!("pages", CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Office", "Pages", Document, 70),
+    "numbers" => rule!("numbers", CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Office", "Numbers", Document, 70),
+    "key" => rule!("key", CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Office", "Keynote", Document, 70),
+    "one" => rule!("one", CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Office", "OneNote", Document, 70),
+    "onetoc2" => rule!("onetoc2", CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Office", "OneNote", Document, 65),
+    "xps" => rule!("xps", CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "XPS", "XPS", Document, 70),
+    "oxps" => rule!("oxps", CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "XPS", "OXPS", Document, 70),
+    "tex" => rule!("tex", CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Text", "TeX", Document, 70),
+    "bib" => rule!("bib", CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Text", "BibTeX", Document, 65),
+    "chm" => rule!("chm", CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Help", "CHM", Document, 70),
+    // 现代前端与其他代码
+    "vue" => rule!("vue", CAT_CODE, GROUP_SOURCE_CODE, FAMILY_JAVASCRIPT, "Code", "SourceCode", "Vue", Code, 90),
+    "svelte" => rule!("svelte", CAT_CODE, GROUP_SOURCE_CODE, FAMILY_JAVASCRIPT, "Code", "SourceCode", "Svelte", Code, 90),
+    "astro" => rule!("astro", CAT_CODE, GROUP_SOURCE_CODE, FAMILY_JAVASCRIPT, "Code", "SourceCode", "Astro", Code, 85),
+    "mjs" => rule!("mjs", CAT_CODE, GROUP_SOURCE_CODE, FAMILY_JAVASCRIPT, "Code", "SourceCode", "JavaScriptModule", Code, 90),
+    "cjs" => rule!("cjs", CAT_CODE, GROUP_SOURCE_CODE, FAMILY_JAVASCRIPT, "Code", "SourceCode", "JavaScript", Code, 85),
+    "cts" => rule!("cts", CAT_CODE, GROUP_SOURCE_CODE, FAMILY_JAVASCRIPT, "Code", "SourceCode", "TypeScriptModule", Code, 85),
+    "gradle" => rule!("gradle", CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "Gradle", Code, 85),
+    "groovy" => rule!("groovy", CAT_CODE, GROUP_SOURCE_CODE, FAMILY_SOURCE_CODE, "Code", "SourceCode", "Groovy", Code, 80),
+    "proto" => rule!("proto", CAT_CODE, GROUP_SOURCE_CODE, FAMILY_SOURCE_CODE, "Code", "SourceCode", "Protobuf", Code, 85),
+    "graphql" => rule!("graphql", CAT_CODE, GROUP_SOURCE_CODE, FAMILY_SOURCE_CODE, "Code", "SourceCode", "GraphQL", Code, 80),
+    "gql" => rule!("gql", CAT_CODE, GROUP_SOURCE_CODE, FAMILY_SOURCE_CODE, "Code", "SourceCode", "GraphQL", Code, 80),
+    "prisma" => rule!("prisma", CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "Prisma", Code, 80),
+    // 数据与科学
+    "jsonl" => rule!("jsonl", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "DataTable", "JSONL", DataScience, 85),
+    "ndjson" => rule!("ndjson", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "DataTable", "NDJSON", DataScience, 85),
+    "msgpack" => rule!("msgpack", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "BinaryData", "MessagePack", DataScience, 80),
+    "bson" => rule!("bson", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "BinaryData", "BSON", DataScience, 80),
+    "pkl" => rule!("pkl", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "BinaryData", "Pickle", DataScience, 75),
+    "pickle" => rule!("pickle", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "BinaryData", "Pickle", DataScience, 75),
+    "npy" => rule!("npy", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "BinaryData", "NumPy", DataScience, 80),
+    "npz" => rule!("npz", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "BinaryData", "NumPy", DataScience, 80),
+    "rds" => rule!("rds", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "RData", "RData", DataScience, 75),
+    "sas7bdat" => rule!("sas7bdat", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "SAS", "SAS", DataScience, 70),
+    "dta" => rule!("dta", CAT_DATASCIENCE, GROUP_DATA, FAMILY_DATA, "DataScience", "Stata", "Stata", DataScience, 70),
+    // 模型
+    "mlmodel" => rule!("mlmodel", CAT_MODEL, GROUP_MODEL, FAMILY_ML_MODEL, "Model", "CoreML", "CoreML", Model, 85),
+    "coreml" => rule!("coreml", CAT_MODEL, GROUP_MODEL, FAMILY_ML_MODEL, "Model", "CoreML", "CoreML", Model, 85),
+    "engine" => rule!("engine", CAT_MODEL, GROUP_MODEL, FAMILY_ML_MODEL, "Model", "Engine", "ModelEngine", Model, 80),
+    "trt" => rule!("trt", CAT_MODEL, GROUP_MODEL, FAMILY_ML_MODEL, "Model", "TensorRT", "TensorRT", Model, 80),
+    "param" => rule!("param", CAT_MODEL, GROUP_MODEL, FAMILY_ML_MODEL, "Model", "Parameters", "Parameters", Model, 75),
+    // 3D 格式
+    "ma" => rule!("ma", CAT_DESIGN, GROUP_DESIGN, FAMILY_DESIGN, "Design", "ThreeD", "ThreeD", Design, 80),
+    "mb" => rule!("mb", CAT_DESIGN, GROUP_DESIGN, FAMILY_DESIGN, "Design", "ThreeD", "ThreeD", Design, 80),
+    "c4d" => rule!("c4d", CAT_DESIGN, GROUP_DESIGN, FAMILY_DESIGN, "Design", "ThreeD", "ThreeD", Design, 80),
+    "3mf" => rule!("3mf", CAT_DESIGN, GROUP_DESIGN, FAMILY_DESIGN, "Design", "ThreeD", "ThreeD", Design, 75),
+    "ply" => rule!("ply", CAT_DESIGN, GROUP_DESIGN, FAMILY_DESIGN, "Design", "ThreeD", "ThreeD", Design, 75),
+    "usd" => rule!("usd", CAT_DESIGN, GROUP_DESIGN, FAMILY_DESIGN, "Design", "ThreeD", "USD", Design, 80),
+    "usdz" => rule!("usdz", CAT_DESIGN, GROUP_DESIGN, FAMILY_DESIGN, "Design", "ThreeD", "USDZ", Design, 80),
+    "abc" => rule!("abc", CAT_DESIGN, GROUP_DESIGN, FAMILY_DESIGN, "Design", "ThreeD", "Alembic", Design, 80),
+    // 安全相关
+    "csr" => rule!("csr", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Certificate", "CertificateRequest", Security, 80),
+    "pub" => rule!("pub", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "PublicKey", "PublicKey", Security, 75),
+    "p7b" => rule!("p7b", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Certificate", "PKCS7", Security, 75),
+    "p7c" => rule!("p7c", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Certificate", "PKCS7", Security, 75),
+    "p7s" => rule!("p7s", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Signature", "PKCS7Signature", Security, 70),
+    "sst" => rule!("sst", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Keystore", "SST", Security, 70),
+    "kdbx" => rule!("kdbx", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Keystore", "KeePass", Security, 85),
+    "age" => rule!("age", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Encryption", "age", Security, 75),
     "iso" => rule!("iso", CAT_DISK_IMAGE, GROUP_DISK_IMAGE, FAMILY_DISK_IMAGE, "DiskImage", "OpticalImage", "OpticalImage", DiskImage, 95),
     "cue" => rule!("cue", CAT_DISK_IMAGE, GROUP_DISK_IMAGE, FAMILY_DISK_IMAGE, "DiskImage", "OpticalImage", "OpticalImage", DiskImage, 75),
     "bin" => rule!("bin", CAT_DISK_IMAGE, GROUP_DISK_IMAGE, FAMILY_DISK_IMAGE, "DiskImage", "OpticalImage", "OpticalImage", DiskImage, 55),
@@ -414,7 +495,8 @@ pub static EXT_RULES: phf::Map<&'static str, ExtensionRule> = phf_map! {
     "cer" => rule!("cer", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Certificate", "Certificate", Security, 90),
     "der" => rule!("der", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Certificate", "Certificate", Security, 85),
     "pem" => rule!("pem", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Certificate", "Certificate", Security, 90),
-    "key" => rule!("key", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "PrivateKey", "PrivateKey", Security, 90),
+    // `key` extension is ambiguous (Keynote vs private key). Keep document mapping and
+    // handle private keys via context rules or safety rules instead of duplicating the key.
     "ppk" => rule!("ppk", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "PrivateKey", "PrivateKey", Security, 85),
     "asc" => rule!("asc", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "PrivateKey", "PrivateKey", Security, 75),
     "pfx" => rule!("pfx", CAT_SECURITY, GROUP_SECURITY, FAMILY_SECURITY, "Security", "Keystore", "Keystore", Security, 90),
@@ -446,7 +528,7 @@ pub static EXT_RULES: phf::Map<&'static str, ExtensionRule> = phf_map! {
     "evtx" => rule!("evtx", CAT_LOG, GROUP_LOG, FAMILY_LOG, "Log", "Diagnostic", "Diagnostic", Log, 85),
     "wer" => rule!("wer", CAT_LOG, GROUP_LOG, FAMILY_LOG, "Log", "Diagnostic", "Diagnostic", Log, 80),
 };
-
+/// 文件名规则
 pub static FILE_NAME_RULES: phf::Map<&'static str, FileNameRule> = phf_map! {
     "makefile" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "BuildProject", "Makefile", Code, 95),
     "dockerfile" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "Docker", "Dockerfile", Code, 95),
@@ -476,8 +558,33 @@ pub static FILE_NAME_RULES: phf::Map<&'static str, FileNameRule> = phf_map! {
     "package-lock.json" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "JavaScript", "package-lock.json", Code, 95),
     "yarn.lock" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "JavaScript", "yarn.lock", Code, 95),
     "pnpm-lock.yaml" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "JavaScript", "pnpm-lock.yaml", Code, 95),
+    "readme.md" => name_rule!(CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Text", "Markdown", "readme.md", Document, 95),
+    "license.md" => name_rule!(CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Text", "Text", "license.md", Document, 95),
+    "copying" => name_rule!(CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Text", "Text", "copying", Document, 85),
+    "notice" => name_rule!(CAT_DOCUMENT, GROUP_DOCUMENT, FAMILY_DOCUMENT, "Document", "Text", "Text", "notice", Document, 85),
+    "pyproject.toml" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "Python", "pyproject.toml", Code, 95),
+    "poetry.lock" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "Python", "poetry.lock", Code, 95),
+    "requirements.txt" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "Python", "requirements.txt", Code, 95),
+    "uv.lock" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "Python", "uv.lock", Code, 85),
+    "go.mod" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "Go", "go.mod", Code, 95),
+    "go.sum" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "Go", "go.sum", Code, 95),
+    "deno.json" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "JavaScript", "deno.json", Code, 90),
+    "deno.lock" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "JavaScript", "deno.lock", Code, 90),
+    "bun.lock" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "JavaScript", "bun.lock", Code, 85),
+    "bun.lockb" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "JavaScript", "bun.lockb", Code, 85),
+    "tsconfig.json" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "TypeScript", "tsconfig.json", Code, 95),
+    "vite.config.ts" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "TypeScript", "vite.config.ts", Code, 90),
+    "webpack.config.js" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "JavaScript", "webpack.config.js", Code, 90),
+    "eslint.config.js" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "JavaScript", "eslint.config.js", Code, 90),
+    "rust-toolchain.toml" => name_rule!(CAT_CODE, GROUP_BUILD_PROJECT, FAMILY_BUILD_PROJECT, "Code", "BuildProject", "Rust", "rust-toolchain.toml", Code, 95),
+    "rustfmt.toml" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "Rust", "rustfmt.toml", Code, 90),
+    "clippy.toml" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "Rust", "clippy.toml", Code, 85),
+    ".npmrc" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "Npm", ".npmrc", Code, 85),
+    ".yarnrc" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "Yarn", ".yarnrc", Code, 85),
+    ".dockerignore" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "Docker", ".dockerignore", Code, 85),
+    ".editorconfig" => name_rule!(CAT_CODE, GROUP_CONFIG, FAMILY_CONFIG, "Code", "Config", "EditorConfig", ".editorconfig", Code, 85),
 };
-
+/// 复合扩展名
 pub static COMPOUND_EXTENSIONS: &[&str] = &[
     "tar.gz",
     "tar.bz2",
@@ -493,8 +600,275 @@ pub static COMPOUND_EXTENSIONS: &[&str] = &[
     "sqlite-wal",
     "sqlite-shm",
     "ext4.vhdx",
+    "test.ts",
+    "test.tsx",
+    "spec.ts",
+    "spec.tsx",
+    "min.css",
+    "module.css",
+    "d.mts",
+    "d.cts",
+    "sqlite-journal",
+    "db-journal",
+    "tar.br",
+    "tar.lz4",
+    "7z.001",
+    "zip.001",
+    "part01.rar",
 ];
 
+/// 语境/上下文规则，用于处理歧义扩展名
+pub static CONTEXT_RULES: &[ContextRule] = &[
+    ContextRule {
+        ext: "ts",
+        patterns: &["/node_modules/", "package.json", "vite.config", "tsconfig"],
+        category: CAT_CODE,
+        group: GROUP_SOURCE_CODE,
+        family: FAMILY_JAVASCRIPT,
+        category_name: "Code",
+        group_name: "SourceCode",
+        family_name: "JavaScript",
+        primary: PrimaryClass::Code,
+        confidence: 90,
+    },
+    ContextRule {
+        ext: "ts",
+        patterns: &[".ts/", "/videos/", ".m2ts", ".m2t"],
+        category: CAT_MEDIA,
+        group: GROUP_VIDEO,
+        family: FAMILY_COMMON_VIDEO,
+        category_name: "Media",
+        group_name: "Video",
+        family_name: "CommonVideo",
+        primary: PrimaryClass::Media,
+        confidence: 70,
+    },
+    ContextRule {
+        ext: "obj",
+        patterns: &["/target/", ".o", ".lib", "build/"],
+        category: CAT_CODE,
+        group: GROUP_BUILD_PROJECT,
+        family: FAMILY_BUILD_PROJECT,
+        category_name: "Code",
+        group_name: "BuildArtifact",
+        family_name: "BuildArtifact",
+        primary: PrimaryClass::Code,
+        confidence: 75,
+    },
+    ContextRule {
+        ext: "obj",
+        patterns: &["/models/", "/3d/", "meshes", "blender", "maya", "3d"],
+        category: CAT_DESIGN,
+        group: GROUP_DESIGN,
+        family: FAMILY_DESIGN,
+        category_name: "Design",
+        group_name: "ThreeD",
+        family_name: "ThreeD",
+        primary: PrimaryClass::Design,
+        confidence: 80,
+    },
+    ContextRule {
+        ext: "raw",
+        patterns: &["/dcim/", "/pictures/", "camera", "cr2", "nef", "dng"],
+        category: CAT_MEDIA,
+        group: GROUP_IMAGE,
+        family: FAMILY_RASTER_IMAGE,
+        category_name: "Media",
+        group_name: "Image",
+        family_name: "RasterImage",
+        primary: PrimaryClass::Media,
+        confidence: 90,
+    },
+    ContextRule {
+        ext: "raw",
+        patterns: &["/images/", "/diskimages/", "img", "vhd", "vmdk"],
+        category: CAT_DISK_IMAGE,
+        group: GROUP_DISK_IMAGE,
+        family: FAMILY_DISK_IMAGE,
+        category_name: "DiskImage",
+        group_name: "ContainerImage",
+        family_name: "ContainerImage",
+        primary: PrimaryClass::DiskImage,
+        confidence: 70,
+    },
+    ContextRule {
+        ext: "bin",
+        patterns: &["/firmware/", "/boot/", "kernel", "rom", "firmware"],
+        category: CAT_EXECUTABLE,
+        group: GROUP_EXECUTABLE,
+        family: FAMILY_EXECUTABLE,
+        category_name: "Executable",
+        group_name: "Firmware",
+        family_name: "Firmware",
+        primary: PrimaryClass::Executable,
+        confidence: 75,
+    },
+    ContextRule {
+        ext: "bin",
+        patterns: &["/models/", "/llama/", ".safetensors", "gguf", "onnx"],
+        category: CAT_MODEL,
+        group: GROUP_MODEL,
+        family: FAMILY_ML_MODEL,
+        category_name: "Model",
+        group_name: "MachineLearningModel",
+        family_name: "MachineLearningModel",
+        primary: PrimaryClass::Model,
+        confidence: 80,
+    },
+    ContextRule {
+        ext: "dat",
+        patterns: &["/saves/", "/savegames/", "steamapps", "game", "save"],
+        category: CAT_GAME,
+        group: GROUP_GAME,
+        family: FAMILY_GAME,
+        category_name: "Game",
+        group_name: "GameSave",
+        family_name: "GameSave",
+        primary: PrimaryClass::Game,
+        confidence: 80,
+    },
+    ContextRule {
+        ext: "dat",
+        patterns: &["/appdata/", "/application data/", "cache", "localstorage"],
+        category: CAT_CACHE,
+        group: GROUP_CACHE,
+        family: FAMILY_CACHE,
+        category_name: "Cache",
+        group_name: "CacheFile",
+        family_name: "CacheFile",
+        primary: PrimaryClass::Cache,
+        confidence: 70,
+    },
+    ContextRule {
+        ext: "map",
+        patterns: &["/sourcemaps/", ".map", "sourcemappingurl"],
+        category: CAT_CODE,
+        group: GROUP_SOURCE_CODE,
+        family: FAMILY_SOURCE_CODE,
+        category_name: "Code",
+        group_name: "SourceCode",
+        family_name: "SourceCode",
+        primary: PrimaryClass::Code,
+        confidence: 85,
+    },
+    ContextRule {
+        ext: "map",
+        patterns: &["/gis/", ".shp", ".geojson", "esri"],
+        category: CAT_DATASCIENCE,
+        group: GROUP_DATA,
+        family: FAMILY_DATA,
+        category_name: "DataScience",
+        group_name: "GIS",
+        family_name: "GIS",
+        primary: PrimaryClass::DataScience,
+        confidence: 80,
+    },
+    ContextRule {
+        ext: "dump",
+        patterns: &[".sql", "mysqldump", "pg_dump", ".sql.gz"],
+        category: CAT_DATABASE,
+        group: GROUP_DATABASE,
+        family: FAMILY_DATABASE,
+        category_name: "Database",
+        group_name: "SqlDump",
+        family_name: "SqlDump",
+        primary: PrimaryClass::Database,
+        confidence: 90,
+    },
+    ContextRule {
+        ext: "dmp",
+        patterns: &["crash", "crashdump", "minidump", "wer"],
+        category: CAT_LOG,
+        group: GROUP_LOG,
+        family: FAMILY_LOG,
+        category_name: "Log",
+        group_name: "CrashDump",
+        family_name: "CrashDump",
+        primary: PrimaryClass::Log,
+        confidence: 90,
+    },
+];
+
+/// 安全级别规则（用于 UI 提示与危险操作拦截）
+pub static SAFETY_RULES: &[SafetyRule] = &[
+    SafetyRule {
+        pattern: "$mft",
+        level: SafetyLevel::Block,
+        description: "NTFS 元数据",
+    },
+    SafetyRule {
+        pattern: "system volume information",
+        level: SafetyLevel::Block,
+        description: "System Volume Information",
+    },
+    SafetyRule {
+        pattern: "winsxs",
+        level: SafetyLevel::Block,
+        description: "WinSxS",
+    },
+    SafetyRule {
+        pattern: "system32",
+        level: SafetyLevel::Block,
+        description: "System32",
+    },
+    SafetyRule {
+        pattern: "windowsapps",
+        level: SafetyLevel::Block,
+        description: "WindowsApps",
+    },
+    SafetyRule {
+        pattern: "pagefile.sys",
+        level: SafetyLevel::Block,
+        description: "Pagefile",
+    },
+    SafetyRule {
+        pattern: "hiberfil.sys",
+        level: SafetyLevel::Block,
+        description: "Hibernation file",
+    },
+    SafetyRule {
+        pattern: "swapfile.sys",
+        level: SafetyLevel::Block,
+        description: "Swap file",
+    },
+    SafetyRule {
+        pattern: "ntuser.dat",
+        level: SafetyLevel::Block,
+        description: "User registry hive",
+    },
+    SafetyRule {
+        pattern: "windows.old",
+        level: SafetyLevel::Warn,
+        description: "Windows.old",
+    },
+    SafetyRule {
+        pattern: "localstorage",
+        level: SafetyLevel::Warn,
+        description: "Browser Local Storage",
+    },
+    SafetyRule {
+        pattern: "indexeddb",
+        level: SafetyLevel::Warn,
+        description: "Browser IndexedDB",
+    },
+    SafetyRule {
+        pattern: "*.vhdx",
+        level: SafetyLevel::Warn,
+        description: "Virtual Disk",
+    },
+    SafetyRule {
+        pattern: "savegames",
+        level: SafetyLevel::Warn,
+        description: "Game Saves",
+    },
+    SafetyRule {
+        pattern: "models",
+        level: SafetyLevel::Warn,
+        description: "AI Models",
+    },
+];
+
+/// 路径规则
 pub static PATH_RULES: &[PathRule] = &[
     PathRule {
         pattern: "node_modules",
@@ -503,17 +877,239 @@ pub static PATH_RULES: &[PathRule] = &[
         category_override: None,
         confidence_boost: 10,
     },
+    // 浏览器缓存
+    PathRule {
+        pattern: "appdata/local/google/chrome/user data/default/cache",
+        usage: UsageClass::BrowserCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: "appdata/local/microsoft/edge/user data/default/cache",
+        usage: UsageClass::BrowserCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: "appdata/local/mozilla/firefox/profiles",
+        usage: UsageClass::BrowserCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: "code cache",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: "gpucache",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: "shadercache",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: "crashpad",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    // 开发缓存
+    PathRule {
+        pattern: ".gradle/caches",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: ".m2/repository",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: ".cargo/registry",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: ".npm",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: ".pnpm-store",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: ".yarn/cache",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: ".venv",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 10,
+    },
+    PathRule {
+        pattern: "__pycache__",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: "go/pkg/mod",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: ".nuget/packages",
+        usage: UsageClass::AppCache,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    // Windows 系统 / 缓存
+    PathRule {
+        pattern: "windows/temp",
+        usage: UsageClass::TemporaryFile,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: "softwaredistribution/download",
+        usage: UsageClass::TemporaryFile,
+        primary_override: Some(PrimaryClass::Cache),
+        category_override: Some(("Cache", CAT_CACHE)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: "windows.old",
+        usage: UsageClass::BackupData,
+        primary_override: Some(PrimaryClass::Backup),
+        category_override: Some(("Backup", CAT_BACKUP)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: "system volume information",
+        usage: UsageClass::SystemFile,
+        primary_override: Some(PrimaryClass::System),
+        category_override: Some(("System", CAT_SYSTEM)),
+        confidence_boost: 30,
+    },
+    PathRule {
+        pattern: "winsxs",
+        usage: UsageClass::SystemFile,
+        primary_override: Some(PrimaryClass::System),
+        category_override: Some(("System", CAT_SYSTEM)),
+        confidence_boost: 30,
+    },
+    // 游戏平台
+    PathRule {
+        pattern: "steam/downloading",
+        usage: UsageClass::GameData,
+        primary_override: Some(PrimaryClass::Game),
+        category_override: Some(("Game", CAT_GAME)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: "steam/steamapps/workshop",
+        usage: UsageClass::GameData,
+        primary_override: Some(PrimaryClass::Game),
+        category_override: Some(("Game", CAT_GAME)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: "epic games",
+        usage: UsageClass::GameData,
+        primary_override: Some(PrimaryClass::Game),
+        category_override: Some(("Game", CAT_GAME)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: "battle.net",
+        usage: UsageClass::GameData,
+        primary_override: Some(PrimaryClass::Game),
+        category_override: Some(("Game", CAT_GAME)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: "riot games",
+        usage: UsageClass::GameData,
+        primary_override: Some(PrimaryClass::Game),
+        category_override: Some(("Game", CAT_GAME)),
+        confidence_boost: 15,
+    },
+    PathRule {
+        pattern: "xboxgames",
+        usage: UsageClass::GameData,
+        primary_override: Some(PrimaryClass::Game),
+        category_override: Some(("Game", CAT_GAME)),
+        confidence_boost: 15,
+    },
+    // 虚拟化
+    PathRule {
+        pattern: "hyper-v",
+        usage: UsageClass::VirtualMachineData,
+        primary_override: Some(PrimaryClass::Virtualization),
+        category_override: Some(("Virtualization", CAT_VIRTUALIZATION)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: "docker-desktop",
+        usage: UsageClass::DockerData,
+        primary_override: Some(PrimaryClass::Virtualization),
+        category_override: Some(("Virtualization", CAT_VIRTUALIZATION)),
+        confidence_boost: 20,
+    },
+    PathRule {
+        pattern: "wsl",
+        usage: UsageClass::WslData,
+        primary_override: Some(PrimaryClass::Virtualization),
+        category_override: Some(("Virtualization", CAT_VIRTUALIZATION)),
+        confidence_boost: 20,
+    },
     PathRule {
         pattern: "target/debug",
         usage: UsageClass::BuildArtifact,
-        primary_override: Some(PrimaryClass::Cache),
+        primary_override: None,
         category_override: None,
         confidence_boost: 10,
     },
     PathRule {
         pattern: "target/release",
         usage: UsageClass::BuildArtifact,
-        primary_override: Some(PrimaryClass::Cache),
+        primary_override: None,
         category_override: None,
         confidence_boost: 10,
     },
@@ -575,6 +1171,7 @@ pub static PATH_RULES: &[PathRule] = &[
     },
 ];
 
+/// 未知文件
 pub fn unknown_class(ext: impl Into<String>) -> FileClass {
     FileClass {
         category: CAT_UNKNOWN,
@@ -594,6 +1191,7 @@ pub fn unknown_class(ext: impl Into<String>) -> FileClass {
     }
 }
 
+/// 无扩展名的文件
 pub fn no_extension_class() -> FileClass {
     FileClass {
         category: CAT_NO_EXTENSION,

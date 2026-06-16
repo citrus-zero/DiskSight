@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::file_safety::{FileSafetyFacts, FileSafetyInfo, SafetyClass, classify_file_facts};
+use crate::file_safety::{FileSafetyFacts, FileSafetyInfo, classify_file_facts};
 use crate::ntfs::engine::FileNode;
 use crate::platform::windows::file_identity::FileIdentity;
 use std::io;
@@ -68,7 +68,7 @@ impl OperationGateway {
 
     pub fn delete_to_recycle_bin(&self, node: &FileNode) -> Result<(), OperationError> {
         let safety = self.validate_before_operation(node, FileOperation::DeleteToRecycleBin)?;
-        if !safety.operation_policy.can_delete_to_recycle_bin {
+        if !safety.operation_policy().can_delete_to_recycle_bin {
             return Err(OperationError::BlockedBySafetyPolicy(safety));
         }
         Err(OperationError::UnsupportedDestructiveOperation)
@@ -96,7 +96,7 @@ impl OperationGateway {
 }
 
 fn operation_allowed(safety: FileSafetyInfo, operation: FileOperation) -> bool {
-    let policy = safety.operation_policy;
+    let policy = safety.operation_policy();
     match operation {
         FileOperation::Open => policy.can_open,
         FileOperation::RevealInExplorer => policy.can_reveal_in_explorer,
@@ -187,16 +187,15 @@ fn windows_err_to_io(e: windows::core::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file_safety::{SafetyReason, policy_for};
+    use crate::file_safety::{SafetyClass, SafetyReason};
     use std::path::PathBuf;
 
     #[test]
     fn policy_blocks_destructive_metadata_operation() {
-        let safety = FileSafetyInfo {
-            class: SafetyClass::NtfsMetadata,
-            reason: SafetyReason::ExplicitNtfsMetadataPath,
-            operation_policy: policy_for(SafetyClass::NtfsMetadata),
-        };
+        let safety = FileSafetyInfo::new(
+            SafetyClass::NtfsMetadata,
+            SafetyReason::ExplicitNtfsMetadataPath,
+        );
 
         assert!(!operation_allowed(
             safety,

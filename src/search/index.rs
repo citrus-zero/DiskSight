@@ -3,28 +3,29 @@ use super::evaluator::{matches_query, normalize_ext, primary_name, usage_name};
 use super::parser::parse_search_query;
 use super::sorter::compare_records;
 use crate::file_classification::{
-    PrimaryClass, UsageClass, classify_file, compound_extension, normal_extension,
+    FileClass, FileClassificationInput, PrimaryClass, UsageClass, classify_file_parts,
+    compound_extension, normal_extension,
 };
 use crate::file_safety::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, OperationPolicy,
-    SafetyClass,
+    SafetyClass, policy_for,
 };
-use crate::ntfs::engine::FileNode;
+use crate::ntfs::engine::{FileNode, FileTree, FileTreeSet, NodeRef};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SearchRecord {
     pub(crate) id: u32,
+    pub(crate) node_ref: NodeRef,
     pub(crate) parent_id: Option<u32>,
     pub(crate) name: String,
-    pub(crate) path: String,
     pub(crate) size: u64,
     pub(crate) is_dir: bool,
     pub(crate) is_metadata: bool,
     pub(crate) safety_class: SafetyClass,
-    pub(crate) operation_policy: OperationPolicy,
     pub(crate) file_attributes: u32,
     pub(crate) created_time: u32,
     pub(crate) modified_time: u32,
@@ -41,6 +42,7 @@ pub(crate) struct SearchRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SearchHit {
+    pub(crate) node_ref: NodeRef,
     pub(crate) name: String,
     pub(crate) path: String,
     pub(crate) size: u64,
@@ -52,7 +54,9 @@ pub(crate) struct SearchHit {
     pub(crate) modified_time: u32,
     pub(crate) accessed_time: u32,
     pub(crate) parent_path: Option<String>,
+    pub(crate) parent_node_ref: Option<NodeRef>,
     pub(crate) ancestor_paths: Vec<String>,
+    pub(crate) ancestor_node_refs: Vec<NodeRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +70,7 @@ pub(crate) struct SearchOutput {
 #[derive(Debug, Clone)]
 pub(crate) struct SearchIndex {
     records: Vec<SearchRecord>,
+    source: Arc<FileTreeSet>,
     by_ext: HashMap<String, Vec<u32>>,
     by_category: HashMap<PrimaryClass, Vec<u32>>,
     by_usage: HashMap<UsageClass, Vec<u32>>,
@@ -88,12 +93,20 @@ pub(crate) struct SearchIndex {
 }
 
 impl SearchIndex {
+    #[allow(dead_code)]
     pub(crate) fn build(nodes: &[FileNode]) -> Self {
+        let trees = if nodes.is_empty() {
+            FileTreeSet::new(Vec::new())
+        } else {
+            FileTreeSet::new(vec![FileTree::from_legacy_roots(0, nodes)])
+        };
+        Self::build_trees(Arc::new(trees))
+    }
+
+    pub(crate) fn build_trees(source: Arc<FileTreeSet>) -> Self {
         let started_at = Instant::now();
-        let mut builder = SearchIndexBuilder::default();
-        for node in nodes {
-            builder.push_node(node, None, 0);
-        }
+        let mut builder = SearchIndexBuilder::new(Arc::clone(&source));
+        builder.push_tree_set();
         let index = builder.finish();
         eprintln!(
             "[DiskSight search] build_index: {:.3} ms for {} records",
@@ -148,38 +161,59 @@ impl SearchIndex {
         Ok(self
             .matching_ids(&query.expr, candidate_ids.as_deref())
             .into_iter()
-            .map(|id| self.records[id as usize].path.clone())
+            .filter_map(|id| self.path_for_record_id(id))
             .collect())
     }
 
     pub(crate) fn hit_for_record(&self, id: u32) -> SearchHit {
         let record = &self.records[id as usize];
+        let path = self
+            .path_for_record(record)
+            .unwrap_or_else(|| record.name.clone());
         let mut ancestor_paths = Vec::new();
+        let mut ancestor_node_refs = Vec::new();
         let mut parent_id = record.parent_id;
         while let Some(id) = parent_id {
             let parent = &self.records[id as usize];
-            if !parent.path.trim().is_empty() {
-                ancestor_paths.push(parent.path.clone());
+            ancestor_node_refs.push(parent.node_ref);
+            if let Some(parent_path) = self.path_for_record(parent)
+                && !parent_path.trim().is_empty()
+            {
+                ancestor_paths.push(parent_path);
             }
             parent_id = parent.parent_id;
         }
         ancestor_paths.reverse();
+        ancestor_node_refs.reverse();
         SearchHit {
+            node_ref: record.node_ref,
             name: record.name.clone(),
-            path: record.path.clone(),
+            path,
             size: record.size,
             is_dir: record.is_dir,
             is_metadata: record.is_metadata,
             safety_class: record.safety_class,
-            operation_policy: record.operation_policy,
+            operation_policy: policy_for(record.safety_class),
             created_time: record.created_time,
             modified_time: record.modified_time,
             accessed_time: record.accessed_time,
-            parent_path: record
+            parent_path: record.parent_id.and_then(|id| self.path_for_record_id(id)),
+            parent_node_ref: record
                 .parent_id
-                .map(|id| self.records[id as usize].path.clone()),
+                .map(|id| self.records[id as usize].node_ref),
             ancestor_paths,
+            ancestor_node_refs,
         }
+    }
+
+    fn path_for_record_id(&self, id: u32) -> Option<String> {
+        self.records
+            .get(id as usize)
+            .and_then(|record| self.path_for_record(record))
+    }
+
+    fn path_for_record(&self, record: &SearchRecord) -> Option<String> {
+        self.source.build_path(record.node_ref)
     }
 
     fn matching_ids(&self, expr: &Expr, candidate_ids: Option<&[u32]>) -> Vec<u32> {
@@ -187,11 +221,19 @@ impl SearchIndex {
             Some(ids) => ids
                 .par_iter()
                 .copied()
-                .filter(|id| matches_query(expr, &self.records[*id as usize]))
+                .filter(|id| {
+                    let record = &self.records[*id as usize];
+                    let path = self.path_for_record(record).unwrap_or_default();
+                    matches_query(expr, record, &path)
+                })
                 .collect(),
             None => (0..self.records.len() as u32)
                 .into_par_iter()
-                .filter(|id| matches_query(expr, &self.records[*id as usize]))
+                .filter(|id| {
+                    let record = &self.records[*id as usize];
+                    let path = self.path_for_record(record).unwrap_or_default();
+                    matches_query(expr, record, &path)
+                })
                 .collect(),
         }
     }
@@ -204,13 +246,7 @@ impl SearchIndex {
         if matched_ids.len() <= limit {
             let mut ids = matched_ids.to_vec();
             if !sort.is_empty() {
-                ids.sort_by(|lhs, rhs| {
-                    compare_records(
-                        &self.records[*lhs as usize],
-                        &self.records[*rhs as usize],
-                        sort,
-                    )
-                });
+                ids.sort_by(|lhs, rhs| self.compare_record_ids(*lhs, *rhs, sort));
             }
             return ids;
         }
@@ -226,15 +262,17 @@ impl SearchIndex {
         }
 
         let mut ids = matched_ids.to_vec();
-        ids.sort_by(|lhs, rhs| {
-            compare_records(
-                &self.records[*lhs as usize],
-                &self.records[*rhs as usize],
-                sort,
-            )
-        });
+        ids.sort_by(|lhs, rhs| self.compare_record_ids(*lhs, *rhs, sort));
         ids.truncate(limit);
         ids
+    }
+
+    fn compare_record_ids(&self, lhs: u32, rhs: u32, sort: &[SortSpec]) -> std::cmp::Ordering {
+        let lhs_record = &self.records[lhs as usize];
+        let rhs_record = &self.records[rhs as usize];
+        let lhs_path = self.path_for_record(lhs_record).unwrap_or_default();
+        let rhs_path = self.path_for_record(rhs_record).unwrap_or_default();
+        compare_records(lhs_record, &lhs_path, rhs_record, &rhs_path, sort)
     }
 
     fn visible_ids_from_sorted_index(
@@ -479,36 +517,116 @@ impl SearchIndex {
     }
 }
 
-#[derive(Default)]
 struct SearchIndexBuilder {
+    source: Arc<FileTreeSet>,
     records: Vec<SearchRecord>,
 }
 
 impl SearchIndexBuilder {
-    fn push_node(&mut self, node: &FileNode, parent_id: Option<u32>, depth: u16) {
+    fn new(source: Arc<FileTreeSet>) -> Self {
+        Self {
+            source,
+            records: Vec::new(),
+        }
+    }
+
+    fn push_tree_set(&mut self) {
+        let roots = self.source.root_refs();
+        let mut stack = roots
+            .into_iter()
+            .rev()
+            .map(|node_ref| (node_ref, None, 0u16))
+            .collect::<Vec<_>>();
+
+        while let Some((node_ref, parent_id, depth)) = stack.pop() {
+            let Some(id) = self.push_record(node_ref, parent_id, depth) else {
+                continue;
+            };
+            if let Some(tree) = self.source.tree(node_ref.tree_index) {
+                let child_depth = depth.saturating_add(1);
+                for child_id in tree
+                    .child_ids(node_ref.node_id)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    stack.push((
+                        NodeRef {
+                            tree_index: node_ref.tree_index,
+                            node_id: child_id,
+                        },
+                        Some(id),
+                        child_depth,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn push_record(
+        &mut self,
+        node_ref: NodeRef,
+        parent_id: Option<u32>,
+        depth: u16,
+    ) -> Option<u32> {
+        let (
+            name,
+            size,
+            is_dir,
+            is_metadata,
+            safety_class,
+            file_attributes,
+            created_time,
+            modified_time,
+            accessed_time,
+        ) = {
+            let node = self.source.node(node_ref)?;
+            (
+                node.name.to_string(),
+                node.size,
+                node.is_dir(),
+                node.is_metadata(),
+                node.safety.class(),
+                node.file_attributes,
+                node.created_time,
+                node.modified_time,
+                node.accessed_time,
+            )
+        };
+        let path = self
+            .source
+            .build_path(node_ref)
+            .unwrap_or_else(|| name.clone());
         let id = self.records.len() as u32;
-        let extension = if node.is_dir {
+        let class = (!is_dir).then(|| {
+            classify_file_parts(FileClassificationInput {
+                name: &name,
+                path: &path,
+                is_dir,
+                is_metadata,
+                safety_class,
+            })
+        });
+        let extension = if is_dir {
             String::new()
         } else {
-            node_extension(&node.name)
+            node_extension_from_class_or_name(&name, class.as_ref())
         };
-        let class = (!node.is_dir).then(|| classify_file(node));
         self.records.push(SearchRecord {
             id,
+            node_ref,
             parent_id,
-            name: node.name.clone(),
-            path: node.path.clone(),
-            size: node.size,
-            is_dir: node.is_dir,
-            is_metadata: node.is_metadata,
-            safety_class: node.safety.class,
-            operation_policy: node.safety.operation_policy,
-            file_attributes: node.file_attributes,
-            created_time: node.created_time,
-            modified_time: node.modified_time,
-            accessed_time: node.accessed_time,
+            name,
+            size,
+            is_dir,
+            is_metadata,
+            safety_class,
+            file_attributes,
+            created_time,
+            modified_time,
+            accessed_time,
             depth,
-            drive: drive_for_path(&node.path),
+            drive: drive_for_path(&path),
             extension,
             primary: class.as_ref().map(|class| class.primary),
             usage: class.as_ref().map(|class| class.usage),
@@ -516,14 +634,13 @@ impl SearchIndexBuilder {
             family: class.as_ref().map(|class| class.family_name),
             confidence: class.as_ref().map(|class| class.confidence),
         });
-        for child in &node.children {
-            self.push_node(child, Some(id), depth.saturating_add(1));
-        }
+        Some(id)
     }
 
     fn finish(self) -> SearchIndex {
         let mut index = SearchIndex {
             records: self.records,
+            source: self.source,
             by_ext: HashMap::new(),
             by_category: HashMap::new(),
             by_usage: HashMap::new(),
@@ -646,6 +763,19 @@ fn node_extension(name: &str) -> String {
         .or_else(|| normal_extension(name))
         .map(normalize_ext)
         .unwrap_or_default()
+}
+
+fn node_extension_from_class_or_name(name: &str, class: Option<&FileClass>) -> String {
+    if let Some(class) = class
+        && !class.filename_matched
+    {
+        let ext = class.extension_name.as_str();
+        if !ext.is_empty() && ext != "unknown" && !ext.starts_with('[') {
+            return normalize_ext(ext.trim_start_matches('.'));
+        }
+    }
+
+    node_extension(name)
 }
 
 fn drive_for_path(path: &str) -> Option<char> {
@@ -982,10 +1112,40 @@ mod tests {
 
     #[test]
     fn search_record_size_regression() {
-        assert_eq!(
-            std::mem::size_of::<SearchRecord>(),
-            168,
+        assert!(
+            std::mem::size_of::<SearchRecord>() <= 144,
             "SearchRecord should stay compact for million-file indexes"
+        );
+    }
+
+    #[test]
+    fn indexed_search_builds_from_compact_tree_source() {
+        let roots = vec![test_dir(
+            "root",
+            r"C:\root",
+            0,
+            vec![test_dir(
+                "docs",
+                r"C:\root\docs",
+                10,
+                vec![test_file("notes.txt", r"C:\root\docs\notes.txt", 10)],
+            )],
+        )];
+        let trees = Arc::new(FileTreeSet::new(vec![FileTree::from_legacy_roots(
+            42, &roots,
+        )]));
+        let index = SearchIndex::build_trees(Arc::clone(&trees));
+
+        let output = index.search("docs ext:txt", 1_735_689_600).unwrap();
+
+        assert_eq!(output.total_matches, 1);
+        assert_eq!(output.results[0].path, r"C:\root\docs\notes.txt");
+        assert_eq!(
+            index.records[2].node_ref,
+            NodeRef {
+                tree_index: 0,
+                node_id: 2
+            }
         );
     }
 

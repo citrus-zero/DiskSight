@@ -136,7 +136,7 @@ pub(crate) fn load_mft_runs_for_scan(
     })
 }
 
-pub(crate) fn scan_mft_to_index_from_runs(
+pub fn scan_mft_to_index_from_runs(
     volume: &File,
     layout: &NtfsLayout,
     runs: &[DataRun],

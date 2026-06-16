@@ -328,16 +328,16 @@ pub(super) fn window_title_bar(
                     main_focus_handle.clone(),
                     cx,
                 ))
-                .child(title_menu_control(
-                    TitleMenu::Edit,
-                    view.active_title_menu,
-                    view.view_mode,
-                    view.treemap_legend_enabled(),
-                    view.search_filter_enabled(),
-                    view.title_menu_dropdown_position(TitleMenu::Edit),
-                    main_focus_handle.clone(),
-                    cx,
-                ))
+                // .child(title_menu_control(
+                //     TitleMenu::Edit,
+                //     view.active_title_menu,
+                //     view.view_mode,
+                //     view.treemap_legend_enabled(),
+                //     view.search_filter_enabled(),
+                //     view.title_menu_dropdown_position(TitleMenu::Edit),
+                //     main_focus_handle.clone(),
+                //     cx,
+                // ))
                 .child(title_menu_control(
                     TitleMenu::View,
                     view.active_title_menu,

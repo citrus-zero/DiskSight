@@ -398,6 +398,7 @@ fn footer_status_item_fixed_width(label: &str) -> Option<f32> {
         "类型" => Some(112.0),
         "属性" => Some(126.0),
         "耗时" => Some(96.0),
+        "操作耗时" => Some(126.0),
         _ => None,
     }
 }

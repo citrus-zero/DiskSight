@@ -1,7 +1,7 @@
-use crate::ntfs::engine::FileNode;
+use crate::ntfs::engine::{FileNode, NodeRef};
 use crate::treemap::{
-    HoverTooltipSnapshot, HoverTransition, TreemapBounds, TreemapConfig, TreemapDataset,
-    TreemapItem, find_node_by_path, format_size,
+    HoverTooltipSnapshot, HoverTransition, ItemKey, TreemapBounds, TreemapConfig, TreemapDataset,
+    TreemapItem, find_node_for_item, format_size,
 };
 use gpui::{
     App, BorderStyle, Bounds, BoxShadow, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Rgba,
@@ -75,7 +75,7 @@ struct VisibleFlameGraphRect {
 pub(crate) fn build_visible_flame_graph_layout(
     dataset: &TreemapDataset,
     roots: &[FileNode],
-    expanded_paths: &HashSet<String>,
+    expanded_node_refs: &HashSet<NodeRef>,
     width: f32,
     height: f32,
     config: TreemapConfig,
@@ -106,7 +106,7 @@ pub(crate) fn build_visible_flame_graph_layout(
         &mut layout.rects,
         dataset.items.clone(),
         roots,
-        expanded_paths,
+        expanded_node_refs,
         config,
         FlameGraphBand {
             direction,
@@ -143,7 +143,7 @@ fn append_flame_graph_rects(
     output: &mut Vec<VisibleFlameGraphRect>,
     items: Vec<TreemapItem>,
     roots: &[FileNode],
-    expanded_paths: &HashSet<String>,
+    expanded_node_refs: &HashSet<NodeRef>,
     config: TreemapConfig,
     band: FlameGraphBand,
     remaining_rects: &mut usize,
@@ -206,9 +206,9 @@ fn append_flame_graph_rects(
         *remaining_rects = remaining_rects.saturating_sub(1);
 
         if band.depth + 1 < band.max_depth
-            && should_show_child_row(&item, band.depth, band.parent_expanded, expanded_paths)
+            && should_show_child_row(&item, band.depth, band.parent_expanded, expanded_node_refs)
             && rect_width >= flame_graph_min_allocated_width()
-            && let Some(node) = find_node_by_path(roots, &item.path)
+            && let Some(node) = find_node_for_item(roots, &item)
             && node.children.iter().any(|child| child.size > 0)
         {
             let child_config = flame_graph_child_config(config, *remaining_rects);
@@ -217,14 +217,16 @@ fn append_flame_graph_rects(
                 output,
                 child_dataset.items,
                 roots,
-                expanded_paths,
+                expanded_node_refs,
                 config,
                 FlameGraphBand {
                     depth: band.depth + 1,
                     x: cursor,
                     width: rect_width,
                     parent_color_index: color_index,
-                    parent_expanded: expanded_paths.contains(&item.path),
+                    parent_expanded: item
+                        .node_ref
+                        .is_some_and(|node_ref| expanded_node_refs.contains(&node_ref)),
                     ..band
                 },
                 remaining_rects,
@@ -342,11 +344,15 @@ fn should_show_child_row(
     item: &TreemapItem,
     depth: usize,
     parent_expanded: bool,
-    expanded_paths: &HashSet<String>,
+    expanded_node_refs: &HashSet<NodeRef>,
 ) -> bool {
     !item.is_aggregate
         && item.is_dir
-        && (depth == 0 || parent_expanded || expanded_paths.contains(&item.path))
+        && (depth == 0
+            || parent_expanded
+            || item
+                .node_ref
+                .is_some_and(|node_ref| expanded_node_refs.contains(&node_ref)))
 }
 
 fn spaced_flame_graph_bounds(bounds: TreemapBounds) -> TreemapBounds {
@@ -450,7 +456,7 @@ pub(crate) fn paint_flame_graph(
     cx: &mut App,
 ) {
     let now = Instant::now();
-    let hover_key = hover_transition.visual_key.as_deref();
+    let hover_key = hover_transition.visual_key.as_ref();
     let hover_progress = hover_transition.progress_at(now).clamp(0.0, 1.0);
     if hover_transition.is_animating(now) {
         window.request_animation_frame();
@@ -461,7 +467,7 @@ pub(crate) fn paint_flame_graph(
         .unwrap_or_default();
     let hover_path_keys = hover_path
         .iter()
-        .map(|rect| rect.item.key.as_str())
+        .map(|rect| rect.item.item_key())
         .collect::<HashSet<_>>();
     let dim_progress = if hover_path.is_empty() {
         0.0
@@ -470,7 +476,7 @@ pub(crate) fn paint_flame_graph(
     };
 
     for rect in &layout.rects {
-        if hover_path_keys.contains(rect.item.key.as_str()) {
+        if hover_path_keys.contains(&rect.item.item_key()) {
             continue;
         }
 
@@ -504,17 +510,17 @@ pub(crate) fn paint_flame_graph(
 
 fn flame_graph_hover_path_rects<'a>(
     layout: &'a VisibleFlameGraphLayout,
-    hover_key: &str,
+    hover_key: &ItemKey,
 ) -> Option<Vec<&'a VisibleFlameGraphRect>> {
     let hovered = layout
         .rects
         .iter()
-        .find(|rect| rect.item.key == hover_key)?;
+        .find(|rect| rect.item.item_key() == *hover_key)?;
     let mut path = layout
         .rects
         .iter()
         .filter(|rect| {
-            rect.item.key == hovered.item.key
+            rect.item.item_key() == hovered.item.item_key()
                 || (rect.item.is_dir && rect.depth < hovered.depth && rect_contains(rect, hovered))
         })
         .collect::<Vec<_>>();
@@ -959,7 +965,7 @@ mod tests {
 
     #[test]
     fn flame_graph_hit_test_prefers_child_row() {
-        let roots = vec![test_dir(
+        let roots = with_node_refs(vec![test_dir(
             "root",
             "root",
             300,
@@ -969,7 +975,7 @@ mod tests {
                 300,
                 vec![test_file("leaf.txt", "root\\docs\\leaf.txt", 300)],
             )],
-        )];
+        )]);
         let dataset = TreemapDataset::from_nodes(&roots[0].children, TreemapConfig::default());
         let layout = build_visible_flame_graph_layout(
             &dataset,
@@ -991,7 +997,7 @@ mod tests {
 
     #[test]
     fn flame_graph_hover_path_includes_visible_ancestors() {
-        let roots = vec![test_dir(
+        let roots = with_node_refs(vec![test_dir(
             "root",
             "root",
             600,
@@ -1014,20 +1020,21 @@ mod tests {
                     vec![test_file("clip.mp4", "root\\media\\clip.mp4", 200)],
                 ),
             ],
-        )];
+        )]);
         let dataset = TreemapDataset::from_nodes(&roots[0].children, TreemapConfig::default());
-        let expanded_paths = HashSet::from(["root\\docs\\nested".to_string()]);
+        let expanded_node_refs = HashSet::from([node_ref_for_path(&roots, "root\\docs\\nested")]);
         let layout = build_visible_flame_graph_layout(
             &dataset,
             &roots,
-            &expanded_paths,
+            &expanded_node_refs,
             500.0,
             260.0,
             TreemapConfig::default(),
             FlameGraphDirection::Flame,
         );
 
-        let path = flame_graph_hover_path_rects(&layout, "root\\docs\\nested\\leaf.txt")
+        let hover_key = ItemKey::Real(node_ref_for_path(&roots, "root\\docs\\nested\\leaf.txt"));
+        let path = flame_graph_hover_path_rects(&layout, &hover_key)
             .expect("leaf hover path should be visible")
             .into_iter()
             .map(|rect| rect.item.path.as_str())
@@ -1115,5 +1122,33 @@ mod tests {
             node.file_attributes = 0;
         }
         node
+    }
+
+    fn with_node_refs(mut nodes: Vec<FileNode>) -> Vec<FileNode> {
+        let mut next_node_id = 0;
+        assign_node_refs(&mut nodes, &mut next_node_id);
+        nodes
+    }
+
+    fn assign_node_refs(nodes: &mut [FileNode], next_node_id: &mut u32) {
+        for node in nodes {
+            node.node_ref = Some(NodeRef {
+                tree_index: 0,
+                node_id: *next_node_id,
+            });
+            *next_node_id += 1;
+            assign_node_refs(&mut node.children, next_node_id);
+        }
+    }
+
+    fn node_ref_for_path(nodes: &[FileNode], path: &str) -> NodeRef {
+        let mut stack: Vec<&FileNode> = nodes.iter().collect();
+        while let Some(node) = stack.pop() {
+            if node.path == path {
+                return node.node_ref.expect("test node should have a NodeRef");
+            }
+            stack.extend(node.children.iter());
+        }
+        panic!("missing test path {path}");
     }
 }

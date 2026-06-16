@@ -1,7 +1,7 @@
 use super::system_icon::system_icon_for_row;
 use super::{FileTreeColumn, FileTreeRow, FileTreeSort, FileTreeSortDirection};
 use crate::MainView;
-use crate::treemap::{HoverTooltipSnapshot, format_size, paint_hover_tooltip};
+use crate::treemap::{HoverTooltipSnapshot, ItemKey, format_size, paint_hover_tooltip};
 use gpui::{
     AnyElement, AppContext, Context, CursorStyle, Div, DragMoveEvent, InteractiveElement,
     IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -259,7 +259,7 @@ pub(crate) fn render_file_tree_view(
     scroll_handle: UniformListScrollHandle,
     column_widths: FileTreeColumnWidths,
     sort: FileTreeSort,
-    selected_key: Option<String>,
+    selected_key: Option<ItemKey>,
     hover_tooltip: Option<HoverTooltipSnapshot>,
     show_path_column: bool,
     empty_message: &'static str,
@@ -327,7 +327,7 @@ pub(crate) fn render_file_tree_view(
                                 rows_for_list.as_slice(),
                                 range,
                                 column_widths,
-                                selected_key_for_list.as_deref(),
+                                selected_key_for_list.as_ref(),
                                 show_path_column,
                                 cx,
                             )
@@ -374,13 +374,14 @@ pub(crate) fn render_file_tree_view(
 pub(crate) fn file_tree_row_mouse_action(
     row: &FileTreeRow,
     event: &MouseDownEvent,
-    selected_key: Option<&str>,
+    selected_key: Option<&ItemKey>,
 ) -> FileTreeRowMouseAction {
     if event.button != MouseButton::Left {
         return FileTreeRowMouseAction::None;
     }
 
-    let is_selected = selected_key == Some(row.path.as_str());
+    let row_key = item_key_for_row(row);
+    let is_selected = selected_key == Some(&row_key);
 
     if event.click_count >= 2 && row.is_dir {
         return if is_selected {
@@ -425,18 +426,25 @@ fn render_file_tree_range(
     rows: &[FileTreeRow],
     range: Range<usize>,
     column_widths: FileTreeColumnWidths,
-    selected_key: Option<&str>,
+    selected_key: Option<&ItemKey>,
     show_path_column: bool,
     cx: &mut Context<MainView>,
 ) -> Vec<Stateful<Div>> {
     range
         .filter_map(|index| {
             rows.get(index).cloned().map(|row| {
-                let is_selected = selected_key == Some(row.path.as_str());
+                let row_key = item_key_for_row(&row);
+                let is_selected = selected_key == Some(&row_key);
                 file_tree_row(index, row, column_widths, is_selected, show_path_column, cx)
             })
         })
         .collect()
+}
+
+fn item_key_for_row(row: &FileTreeRow) -> ItemKey {
+    row.node_ref
+        .map(ItemKey::Real)
+        .unwrap_or_else(|| ItemKey::Virtual(row.path.clone()))
 }
 
 fn file_tree_header(
@@ -927,7 +935,7 @@ mod tests {
             FileTreeRowMouseAction::SelectOnly
         );
         assert_eq!(
-            file_tree_row_mouse_action(&folder, &event, Some(folder.path.as_str())),
+            file_tree_row_mouse_action(&folder, &event, Some(&item_key_for_row(&folder))),
             FileTreeRowMouseAction::ToggleExpansion
         );
 
@@ -937,7 +945,7 @@ mod tests {
             FileTreeRowMouseAction::SelectOnly
         );
         assert_eq!(
-            file_tree_row_mouse_action(&folder, &event, Some(folder.path.as_str())),
+            file_tree_row_mouse_action(&folder, &event, Some(&item_key_for_row(&folder))),
             FileTreeRowMouseAction::OpenDirectory
         );
 
@@ -947,7 +955,11 @@ mod tests {
             FileTreeRowMouseAction::SelectOnly
         );
         assert_eq!(
-            file_tree_row_mouse_action(&empty_folder, &event, Some(empty_folder.path.as_str())),
+            file_tree_row_mouse_action(
+                &empty_folder,
+                &event,
+                Some(&item_key_for_row(&empty_folder))
+            ),
             FileTreeRowMouseAction::OpenDirectory
         );
 
@@ -960,7 +972,7 @@ mod tests {
 
         event.button = MouseButton::Right;
         assert_eq!(
-            file_tree_row_mouse_action(&folder, &event, Some(folder.path.as_str())),
+            file_tree_row_mouse_action(&folder, &event, Some(&item_key_for_row(&folder))),
             FileTreeRowMouseAction::None
         );
     }
@@ -1048,6 +1060,7 @@ mod tests {
 
     fn test_file_tree_row(is_dir: bool, has_children: bool) -> FileTreeRow {
         FileTreeRow {
+            node_ref: None,
             name: "docs".to_string(),
             path: r"C:\root\docs".to_string(),
             size: 100,

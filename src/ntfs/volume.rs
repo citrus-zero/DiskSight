@@ -28,6 +28,8 @@ const ALPHABET_LEN: u32 = 26;
 /// NTFS卷布局信息
 #[derive(Debug, Clone, Copy)]
 pub struct NtfsLayout {
+    /// 卷序列号，用于将 per-node file identity 中的重复卷信息提升到 FileTree 级别
+    pub volume_serial_number: u64,
     /// 每簇字节数
     pub cluster_size: u32,
     /// 卷已用空间（不含保留空间）
@@ -101,6 +103,7 @@ fn read_ntfs_layout(handle: HANDLE) -> io::Result<NtfsLayout> {
     let total_reserved = ntfs_volume_data.TotalReserved as u64;
 
     Ok(NtfsLayout {
+        volume_serial_number: ntfs_volume_data.VolumeSerialNumber as u64,
         cluster_size, // 每簇字节数
         volume_used_bytes: total_clusters
             .saturating_sub(free_clusters)

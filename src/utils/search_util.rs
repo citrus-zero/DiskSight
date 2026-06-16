@@ -1,11 +1,16 @@
 use crate::file_safety::{OperationPolicy, SafetyClass};
-use crate::file_tree::{FileTreeNodeStats, build_file_tree_stats};
-use crate::ntfs::engine::FileNode;
-use crate::search::{SearchError, SearchHit, SearchIndex, SearchOutput};
+use crate::file_tree::FileTreeNodeStats;
+#[cfg(test)]
+use crate::file_tree::build_file_tree_stats;
+use crate::ntfs::engine::{FileNode, NodeRef};
+#[cfg(test)]
+use crate::search::SearchIndex;
+use crate::search::{SearchError, SearchHit, SearchOutput};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SearchResult {
+    pub(crate) node_ref: Option<NodeRef>,
     pub(crate) name: String,
     pub(crate) path: String,
     pub(crate) size: u64,
@@ -17,7 +22,9 @@ pub(crate) struct SearchResult {
     pub(crate) modified_time: u32,
     pub(crate) accessed_time: u32,
     pub(crate) parent_path: Option<String>,
+    pub(crate) parent_node_ref: Option<NodeRef>,
     pub(crate) ancestor_paths: Vec<String>,
+    pub(crate) ancestor_node_refs: Vec<NodeRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +39,7 @@ pub(crate) struct SearchRefresh {
 }
 
 impl SearchRefresh {
+    #[cfg(test)]
     pub(crate) fn build_with_index(
         nodes: &[FileNode],
         index: &SearchIndex,
@@ -105,6 +113,7 @@ impl SearchRefresh {
 impl From<SearchHit> for SearchResult {
     fn from(hit: SearchHit) -> Self {
         Self {
+            node_ref: Some(hit.node_ref),
             name: hit.name,
             path: hit.path,
             size: hit.size,
@@ -116,7 +125,9 @@ impl From<SearchHit> for SearchResult {
             modified_time: hit.modified_time,
             accessed_time: hit.accessed_time,
             parent_path: hit.parent_path,
+            parent_node_ref: hit.parent_node_ref,
             ancestor_paths: hit.ancestor_paths,
+            ancestor_node_refs: hit.ancestor_node_refs,
         }
     }
 }
@@ -225,18 +236,21 @@ fn collect_search_results_inner(
     for node in nodes {
         if node_matches_search(node, terms) {
             results.push(SearchResult {
+                node_ref: node.node_ref,
                 name: node.name.clone(),
                 path: node.path.clone(),
                 size: node.size,
                 is_dir: node.is_dir,
                 is_metadata: node.is_metadata,
-                safety_class: node.safety.class,
-                operation_policy: node.safety.operation_policy,
+                safety_class: node.safety.class(),
+                operation_policy: node.safety.operation_policy(),
                 created_time: node.created_time,
                 modified_time: node.modified_time,
                 accessed_time: node.accessed_time,
                 parent_path: ancestors.last().cloned(),
+                parent_node_ref: None,
                 ancestor_paths: ancestors.clone(),
+                ancestor_node_refs: Vec::new(),
             });
         }
 

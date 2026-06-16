@@ -1,6 +1,8 @@
 //! NTFS scan facade: produce renderable `FileNode` trees directly.
 
-use crate::file_safety::{FileSafetyInfo, classify_file_node};
+use crate::file_safety::{
+    FileSafetyFacts, FileSafetyInfo, PackedSafety, classify_file_facts, classify_file_node,
+};
 use crate::ntfs::error::Error;
 use crate::ntfs::file_entry::FileId;
 use crate::ntfs::file_index::{FileIndex, PathCache};
@@ -15,6 +17,417 @@ use std::fs::File;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+pub type NodeId = u32;
+pub const INVALID_NODE: NodeId = u32::MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeRef {
+    pub tree_index: u32,
+    pub node_id: NodeId,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct NodeFlags(u16);
+
+impl NodeFlags {
+    pub const IS_DIR: u16 = 1 << 0;
+    pub const IS_METADATA: u16 = 1 << 1;
+    pub const PARENT_RECORD_VALID: u16 = 1 << 2;
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub fn from_facts(is_dir: bool, is_metadata: bool, parent_record_valid: bool) -> Self {
+        let mut flags = Self::empty();
+        flags.set(Self::IS_DIR, is_dir);
+        flags.set(Self::IS_METADATA, is_metadata);
+        flags.set(Self::PARENT_RECORD_VALID, parent_record_valid);
+        flags
+    }
+
+    #[allow(dead_code)]
+    pub fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub fn is_dir(self) -> bool {
+        self.has(Self::IS_DIR)
+    }
+
+    pub fn is_metadata(self) -> bool {
+        self.has(Self::IS_METADATA)
+    }
+
+    pub fn parent_record_valid(self) -> bool {
+        self.has(Self::PARENT_RECORD_VALID)
+    }
+
+    pub fn has(self, bit: u16) -> bool {
+        self.0 & bit != 0
+    }
+
+    pub fn set(&mut self, bit: u16, enabled: bool) {
+        if enabled {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FileNodeCompact {
+    pub name: Box<str>,
+    pub parent: NodeId,
+    pub first_child: NodeId,
+    pub child_count: u32,
+    pub size: u64,
+    pub mft_record_number: u64,
+    pub file_attributes: u32,
+    pub safety: PackedSafety,
+    pub flags: NodeFlags,
+    pub created_time: u32,
+    pub modified_time: u32,
+    pub accessed_time: u32,
+}
+
+impl FileNodeCompact {
+    fn from_legacy_node(node: &FileNode, parent: NodeId) -> Self {
+        let name = if parent == INVALID_NODE && !node.path.is_empty() {
+            node.path.as_str()
+        } else {
+            node.name.as_str()
+        };
+        Self {
+            name: name.into(),
+            parent,
+            first_child: INVALID_NODE,
+            child_count: 0,
+            size: node.size,
+            mft_record_number: node.mft_record_number,
+            file_attributes: node.file_attributes,
+            safety: node.safety.packed,
+            flags: NodeFlags::from_facts(node.is_dir, node.is_metadata, node.parent_record_valid),
+            created_time: node.created_time,
+            modified_time: node.modified_time,
+            accessed_time: node.accessed_time,
+        }
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.flags.is_dir()
+    }
+
+    pub fn is_metadata(&self) -> bool {
+        self.flags.is_metadata()
+    }
+
+    pub fn parent_record_valid(&self) -> bool {
+        self.flags.parent_record_valid()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FileTree {
+    #[allow(dead_code)]
+    pub volume_serial_number: u64,
+    pub nodes: Vec<FileNodeCompact>,
+}
+
+impl FileTree {
+    pub fn new(volume_serial_number: u64) -> Self {
+        Self {
+            volume_serial_number,
+            nodes: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(volume_serial_number: u64, capacity: usize) -> Self {
+        Self {
+            volume_serial_number,
+            nodes: Vec::with_capacity(capacity),
+        }
+    }
+
+    pub fn from_legacy_roots(volume_serial_number: u64, roots: &[FileNode]) -> Self {
+        let mut tree = Self::with_capacity(volume_serial_number, count_legacy_nodes(roots));
+        let mut pending = Vec::new();
+
+        for root in roots {
+            let root_id = tree.push_legacy_shallow(root, INVALID_NODE);
+            pending.push((root_id, root));
+        }
+
+        while let Some((parent_id, legacy)) = pending.pop() {
+            if legacy.children.is_empty() {
+                continue;
+            }
+
+            let first_child = tree.nodes.len() as NodeId;
+            let child_count = legacy.children.len() as u32;
+            if let Some(parent) = tree.nodes.get_mut(parent_id as usize) {
+                parent.first_child = first_child;
+                parent.child_count = child_count;
+            }
+
+            for child in &legacy.children {
+                tree.push_legacy_shallow(child, parent_id);
+            }
+            for offset in (0..legacy.children.len()).rev() {
+                pending.push((first_child + offset as NodeId, &legacy.children[offset]));
+            }
+        }
+
+        tree
+    }
+
+    fn push_legacy_shallow(&mut self, node: &FileNode, parent: NodeId) -> NodeId {
+        let id = self.nodes.len() as NodeId;
+        self.nodes
+            .push(FileNodeCompact::from_legacy_node(node, parent));
+        id
+    }
+
+    pub fn node(&self, node_id: NodeId) -> Option<&FileNodeCompact> {
+        self.nodes.get(node_id as usize)
+    }
+
+    pub fn root_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, node)| (node.parent == INVALID_NODE).then_some(idx as NodeId))
+    }
+
+    pub fn child_ids(&self, node_id: NodeId) -> ChildIds {
+        let Some(node) = self.node(node_id) else {
+            return ChildIds::empty();
+        };
+        if node.first_child == INVALID_NODE || node.child_count == 0 {
+            return ChildIds::empty();
+        }
+
+        ChildIds {
+            next: node.first_child,
+            end: node.first_child.saturating_add(node.child_count),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn children_of(&self, node_id: NodeId) -> Option<&[FileNodeCompact]> {
+        let node = self.node(node_id)?;
+        if node.first_child == INVALID_NODE || node.child_count == 0 {
+            return Some(&[]);
+        }
+        let start = node.first_child as usize;
+        let end = start.checked_add(node.child_count as usize)?;
+        self.nodes.get(start..end)
+    }
+
+    pub fn build_path(&self, node_id: NodeId) -> Option<String> {
+        let mut names = Vec::new();
+        let mut current = node_id;
+        let mut guard = 0usize;
+        loop {
+            let node = self.node(current)?;
+            if !node.name.is_empty() {
+                names.push(node.name.as_ref());
+            }
+            if node.parent == INVALID_NODE {
+                break;
+            }
+            current = node.parent;
+            guard += 1;
+            if guard > self.nodes.len() {
+                return None;
+            }
+        }
+
+        names.reverse();
+        Some(names.join("\\"))
+    }
+
+    #[allow(dead_code)]
+    pub fn iter_dfs(&self, roots: impl IntoIterator<Item = NodeId>) -> DfsIter<'_> {
+        let mut stack: Vec<_> = roots.into_iter().collect();
+        stack.reverse();
+        DfsIter { tree: self, stack }
+    }
+
+    pub fn to_legacy_roots(&self) -> Vec<FileNode> {
+        self.to_legacy_roots_with_tree_index(0)
+    }
+
+    fn to_legacy_roots_with_tree_index(&self, tree_index: u32) -> Vec<FileNode> {
+        let paths = self.materialized_paths();
+        let mut built: Vec<Option<FileNode>> = vec![None; self.nodes.len()];
+
+        for node_id in (0..self.nodes.len()).rev() {
+            let compact = &self.nodes[node_id];
+            let children = self
+                .child_ids(node_id as NodeId)
+                .filter_map(|child_id| built.get_mut(child_id as usize)?.take())
+                .collect();
+            built[node_id] = Some(FileNode {
+                name: compact.name.to_string(),
+                path: paths
+                    .get(node_id)
+                    .cloned()
+                    .unwrap_or_else(|| compact.name.to_string()),
+                size: compact.size,
+                is_dir: compact.is_dir(),
+                is_metadata: compact.is_metadata(),
+                mft_record_number: compact.mft_record_number,
+                file_attributes: compact.file_attributes,
+                file_identity: None,
+                node_ref: Some(NodeRef {
+                    tree_index,
+                    node_id: node_id as NodeId,
+                }),
+                parent_record_valid: compact.parent_record_valid(),
+                safety: FileSafetyInfo {
+                    packed: compact.safety,
+                },
+                created_time: compact.created_time,
+                modified_time: compact.modified_time,
+                accessed_time: compact.accessed_time,
+                children,
+            });
+        }
+
+        self.root_ids()
+            .filter_map(|node_id| built.get_mut(node_id as usize)?.take())
+            .collect()
+    }
+
+    fn materialized_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = Vec::with_capacity(self.nodes.len());
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if node.parent != INVALID_NODE
+                && (node.parent as usize) < idx
+                && let Some(parent_path) = paths.get(node.parent as usize)
+            {
+                paths.push(join_tree_path(parent_path, &node.name));
+                continue;
+            }
+            paths.push(
+                self.build_path(idx as NodeId)
+                    .unwrap_or_else(|| node.name.to_string()),
+            );
+        }
+        paths
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FileTreeSet {
+    pub trees: Vec<FileTree>,
+}
+
+impl FileTreeSet {
+    pub fn new(trees: Vec<FileTree>) -> Self {
+        Self { trees }
+    }
+
+    pub fn root_refs(&self) -> Vec<NodeRef> {
+        let mut roots = Vec::new();
+        for (tree_index, tree) in self.trees.iter().enumerate() {
+            roots.extend(tree.root_ids().map(|node_id| NodeRef {
+                tree_index: tree_index as u32,
+                node_id,
+            }));
+        }
+        roots
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.trees.iter().all(|tree| tree.nodes.is_empty())
+    }
+
+    pub fn tree(&self, tree_index: u32) -> Option<&FileTree> {
+        self.trees.get(tree_index as usize)
+    }
+
+    pub fn node(&self, node_ref: NodeRef) -> Option<&FileNodeCompact> {
+        self.tree(node_ref.tree_index)?.node(node_ref.node_id)
+    }
+
+    pub fn build_path(&self, node_ref: NodeRef) -> Option<String> {
+        self.tree(node_ref.tree_index)?.build_path(node_ref.node_id)
+    }
+
+    #[allow(dead_code)]
+    pub fn parent_ref(&self, node_ref: NodeRef) -> Option<NodeRef> {
+        let parent = self.node(node_ref)?.parent;
+        (parent != INVALID_NODE).then_some(NodeRef {
+            tree_index: node_ref.tree_index,
+            node_id: parent,
+        })
+    }
+
+    pub fn to_legacy_roots(&self) -> Vec<FileNode> {
+        self.trees
+            .iter()
+            .enumerate()
+            .flat_map(|(tree_index, tree)| tree.to_legacy_roots_with_tree_index(tree_index as u32))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChildIds {
+    next: NodeId,
+    end: NodeId,
+}
+
+impl ChildIds {
+    fn empty() -> Self {
+        Self { next: 0, end: 0 }
+    }
+}
+
+impl Iterator for ChildIds {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.end {
+            return None;
+        }
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        Some(id)
+    }
+}
+
+#[allow(dead_code)]
+pub struct DfsIter<'a> {
+    tree: &'a FileTree,
+    stack: Vec<NodeId>,
+}
+
+impl<'a> Iterator for DfsIter<'a> {
+    type Item = (NodeId, &'a FileNodeCompact);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let node_id = self.stack.pop()?;
+        let node = self.tree.node(node_id)?;
+        let child_ids = self.tree.child_ids(node_id).collect::<Vec<_>>();
+        self.stack.extend(child_ids.into_iter().rev());
+        Some((node_id, node))
+    }
+}
+
+fn count_legacy_nodes(nodes: &[FileNode]) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<&FileNode> = nodes.iter().collect();
+    while let Some(node) = stack.pop() {
+        count += 1;
+        stack.extend(node.children.iter());
+    }
+    count
+}
+
 #[derive(Debug, Clone)]
 pub struct FileNode {
     pub name: String,
@@ -25,6 +438,7 @@ pub struct FileNode {
     pub mft_record_number: u64,
     pub file_attributes: u32,
     pub file_identity: Option<FileIdentity>,
+    pub node_ref: Option<NodeRef>,
     pub parent_record_valid: bool,
     pub safety: FileSafetyInfo,
     pub created_time: u32,
@@ -44,6 +458,7 @@ impl FileNode {
             mft_record_number: u64::MAX,
             file_attributes: crate::file_safety::FILE_ATTRIBUTE_DIRECTORY,
             file_identity: None,
+            node_ref: None,
             parent_record_valid: true,
             safety: FileSafetyInfo::default(),
             created_time: 0,
@@ -58,6 +473,7 @@ impl FileNode {
 
 struct DriveIndex {
     drive: char,
+    volume_serial_number: u64,
     index: FileIndex,
 }
 
@@ -345,6 +761,14 @@ fn physical_device_key(physical_device: Option<PhysicalDeviceId>, drive: char) -
         .unwrap_or((1u64 << 63) | drive as u64)
 }
 
+fn volume_serial_or_fallback(volume_serial_number: u64, drive: char) -> u64 {
+    if volume_serial_number == 0 {
+        (1u64 << 63) | drive.to_ascii_uppercase() as u64
+    } else {
+        volume_serial_number
+    }
+}
+
 pub struct SearchEngine {
     drives: Vec<DriveIndex>,
 }
@@ -500,7 +924,11 @@ impl SearchEngineBuilder {
         )
         .ok()?;
 
-        Some(DriveIndex { drive, index })
+        Some(DriveIndex {
+            drive,
+            volume_serial_number: volume_serial_or_fallback(layout.volume_serial_number, drive),
+            index,
+        })
     }
 }
 
@@ -562,6 +990,7 @@ impl DriveScanScheduler {
 }
 
 impl SearchEngine {
+    #[allow(dead_code)]
     pub fn scan_paths<S: AsRef<str>>(paths: &[S]) -> Result<Vec<FileNode>, Error> {
         let requested_paths = Self::parse_requested_paths(paths)?;
         if requested_paths.is_empty() {
@@ -573,15 +1002,42 @@ impl SearchEngine {
         Ok(engine.file_tree_for_requested_paths(&requested_paths))
     }
 
+    pub fn scan_paths_trees<S: AsRef<str>>(paths: &[S]) -> Result<FileTreeSet, Error> {
+        let requested_paths = Self::parse_requested_paths(paths)?;
+        if requested_paths.is_empty() {
+            return Ok(FileTreeSet::new(Vec::new()));
+        }
+
+        let engine =
+            SearchEngineBuilder::new(Some(collect_requested_drives(&requested_paths))).build()?;
+        Ok(engine.file_tree_set_for_requested_paths(&requested_paths))
+    }
+
+    #[allow(dead_code)]
     pub fn scan_all() -> Result<Vec<FileNode>, Error> {
         let started_at = Instant::now();
         let engine = SearchEngineBuilder::new(None).build()?;
         log_scan_timing("scan_all index build", started_at.elapsed());
 
         let started_at = Instant::now();
-        let tree = engine.file_tree();
-        log_scan_timing("scan_all file_tree", started_at.elapsed());
-        Ok(tree)
+        let trees = engine.file_tree_set();
+        log_scan_timing("scan_all compact file_tree_set", started_at.elapsed());
+
+        let started_at = Instant::now();
+        let roots = trees.to_legacy_roots();
+        log_scan_timing("scan_all legacy view materialization", started_at.elapsed());
+        Ok(roots)
+    }
+
+    pub fn scan_all_trees() -> Result<FileTreeSet, Error> {
+        let started_at = Instant::now();
+        let engine = SearchEngineBuilder::new(None).build()?;
+        log_scan_timing("scan_all_trees index build", started_at.elapsed());
+
+        let started_at = Instant::now();
+        let trees = engine.file_tree_set();
+        log_scan_timing("scan_all_trees file_tree_set", started_at.elapsed());
+        Ok(trees)
     }
 
     fn parse_requested_paths<S: AsRef<str>>(paths: &[S]) -> Result<Vec<RequestedPath>, Error> {
@@ -591,6 +1047,7 @@ impl SearchEngine {
             .collect()
     }
 
+    #[allow(dead_code)]
     fn file_tree(&self) -> Vec<FileNode> {
         self.drives
             .par_iter()
@@ -599,6 +1056,15 @@ impl SearchEngine {
             .into_iter()
             .flatten()
             .collect()
+    }
+
+    fn file_tree_set(&self) -> FileTreeSet {
+        FileTreeSet::new(
+            self.drives
+                .par_iter()
+                .map(Self::build_compact_file_tree_for_drive)
+                .collect(),
+        )
     }
 
     fn file_tree_for_requested_paths(&self, requested_paths: &[RequestedPath]) -> Vec<FileNode> {
@@ -667,6 +1133,38 @@ impl SearchEngine {
         result
     }
 
+    fn file_tree_set_for_requested_paths(&self, requested_paths: &[RequestedPath]) -> FileTreeSet {
+        let nodes = self.file_tree_for_requested_paths(requested_paths);
+        let mut order = Vec::new();
+        let mut grouped: HashMap<char, Vec<FileNode>> = HashMap::new();
+
+        for node in nodes {
+            let Some(drive) = drive_for_tree_path(&node.path) else {
+                continue;
+            };
+            if !grouped.contains_key(&drive) {
+                order.push(drive);
+            }
+            grouped.entry(drive).or_default().push(node);
+        }
+
+        let trees = order
+            .into_iter()
+            .filter_map(|drive| {
+                let roots = grouped.remove(&drive)?;
+                let volume_serial_number = self
+                    .drives
+                    .iter()
+                    .find(|di| di.drive.eq_ignore_ascii_case(&drive))
+                    .map(|di| di.volume_serial_number)
+                    .unwrap_or_else(|| volume_serial_or_fallback(0, drive));
+                Some(FileTree::from_legacy_roots(volume_serial_number, &roots))
+            })
+            .collect();
+        FileTreeSet::new(trees)
+    }
+
+    #[allow(dead_code)]
     fn build_file_tree_for_drive(di: &DriveIndex) -> Vec<FileNode> {
         let n = di.index.parent.len();
         if n == 0 {
@@ -676,6 +1174,106 @@ impl SearchEngine {
         let (child_offsets, children) = build_child_csr(&di.index.parent);
         let metadata_mask = build_metadata_mask(&di.index, &child_offsets, &children);
         Self::build_file_tree_for_drive_with_csr(di, &child_offsets, &children, &metadata_mask)
+    }
+
+    fn build_compact_file_tree_for_drive(di: &DriveIndex) -> FileTree {
+        let n = di.index.parent.len();
+        if n == 0 {
+            return FileTree::new(di.volume_serial_number);
+        }
+
+        let (child_offsets, children) = build_child_csr(&di.index.parent);
+        let metadata_mask = build_metadata_mask(&di.index, &child_offsets, &children);
+        Self::build_compact_file_tree_for_drive_with_csr(
+            di,
+            &child_offsets,
+            &children,
+            &metadata_mask,
+        )
+    }
+
+    fn build_compact_file_tree_for_drive_with_csr(
+        di: &DriveIndex,
+        child_offsets: &[u32],
+        children: &[FileId],
+        metadata_mask: &[bool],
+    ) -> FileTree {
+        let n = di.index.parent.len();
+        let visible_roots = di
+            .index
+            .parent
+            .iter()
+            .enumerate()
+            .filter(|(idx, parent_id)| {
+                let parent_idx = **parent_id as usize;
+                (parent_idx == *idx || parent_idx >= n)
+                    && !metadata_mask.get(*idx).copied().unwrap_or(false)
+            })
+            .count();
+        let mut tree = FileTree::with_capacity(di.volume_serial_number, visible_roots);
+        let mut pending = Vec::new();
+
+        for (idx, &parent_id) in di.index.parent.iter().enumerate() {
+            let parent_idx = parent_id as usize;
+            if parent_idx == idx || parent_idx >= n {
+                if metadata_mask.get(idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                let rec = di.index.record(idx as FileId);
+                let path = root_tree_path(di.drive, rec.name());
+                let node_id = push_compact_record(
+                    &mut tree,
+                    di,
+                    idx as FileId,
+                    INVALID_NODE,
+                    &path,
+                    metadata_mask,
+                );
+                pending.push((node_id, idx as FileId, path));
+            }
+        }
+
+        while let Some((parent_node_id, file_id, path)) = pending.pop() {
+            let idx = file_id as usize;
+            let start = child_offsets[idx] as usize;
+            let end = child_offsets[idx + 1] as usize;
+            let first_child = tree.nodes.len() as NodeId;
+            let mut child_count = 0u32;
+            let mut child_work = Vec::new();
+
+            for &child_id in &children[start..end] {
+                if metadata_mask
+                    .get(child_id as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+
+                let child_rec = di.index.record(child_id);
+                let child_path = join_tree_path(&path, child_rec.name());
+                let child_node_id = push_compact_record(
+                    &mut tree,
+                    di,
+                    child_id,
+                    parent_node_id,
+                    &child_path,
+                    metadata_mask,
+                );
+                child_count = child_count.saturating_add(1);
+                child_work.push((child_node_id, child_id, child_path));
+            }
+
+            if child_count > 0 {
+                if let Some(parent) = tree.nodes.get_mut(parent_node_id as usize) {
+                    parent.first_child = first_child;
+                    parent.child_count = child_count;
+                }
+                pending.extend(child_work.into_iter().rev());
+            }
+        }
+
+        tree
     }
 
     fn build_file_tree_for_drive_with_csr(
@@ -769,6 +1367,7 @@ impl SearchEngine {
             mft_record_number: rec.mft_record_number(),
             file_attributes: rec.file_attributes(),
             file_identity: None,
+            node_ref: None,
             parent_record_valid: rec.parent_record_valid(),
             safety: FileSafetyInfo::default(),
             created_time: rec.created(),
@@ -895,6 +1494,7 @@ impl SearchEngine {
             mft_record_number: rec.mft_record_number(),
             file_attributes: rec.file_attributes(),
             file_identity: None,
+            node_ref: None,
             parent_record_valid: rec.parent_record_valid(),
             safety: FileSafetyInfo::default(),
             created_time: rec.created(),
@@ -936,6 +1536,15 @@ fn normalize_requested_path_key(path: &str) -> String {
 
 fn visible_leaf_name(path: &str) -> &str {
     path.rsplit('\\').next().unwrap_or(path)
+}
+
+fn drive_for_tree_path(path: &str) -> Option<char> {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(bytes[0].to_ascii_uppercase() as char)
+    } else {
+        None
+    }
 }
 
 fn drive_root_label(drive: char) -> String {
@@ -982,6 +1591,44 @@ fn join_tree_path(parent_path: &str, name: &str) -> String {
         path.push_str(name);
         path
     }
+}
+
+fn push_compact_record(
+    tree: &mut FileTree,
+    di: &DriveIndex,
+    file_id: FileId,
+    parent: NodeId,
+    path: &str,
+    metadata_mask: &[bool],
+) -> NodeId {
+    let rec = di.index.record(file_id);
+    let is_metadata = metadata_mask
+        .get(file_id as usize)
+        .copied()
+        .unwrap_or(false);
+    let safety = classify_file_facts(FileSafetyFacts {
+        path,
+        file_attributes: rec.file_attributes(),
+        is_metadata,
+        mft_record_number: rec.mft_record_number(),
+        parent_record_valid: rec.parent_record_valid(),
+    });
+    let node_id = tree.nodes.len() as NodeId;
+    tree.nodes.push(FileNodeCompact {
+        name: file_node_display_name(di.drive, rec.name(), path).into_boxed_str(),
+        parent,
+        first_child: INVALID_NODE,
+        child_count: 0,
+        size: rec.display_size(),
+        mft_record_number: rec.mft_record_number(),
+        file_attributes: rec.file_attributes(),
+        safety: safety.packed,
+        flags: NodeFlags::from_facts(rec.is_dir(), is_metadata, rec.parent_record_valid()),
+        created_time: rec.created(),
+        modified_time: rec.modified(),
+        accessed_time: rec.accessed(),
+    });
+    node_id
 }
 
 fn collect_requested_drives(requested_paths: &[RequestedPath]) -> Vec<char> {
@@ -1122,10 +1769,126 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn compact_file_tree_builds_paths_and_contiguous_child_ranges() {
+        let roots = vec![FileNode::synthetic_root(
+            "C:".to_string(),
+            "C:".to_string(),
+            30,
+            vec![
+                FileNode::synthetic_root(
+                    "docs".to_string(),
+                    r"C:\docs".to_string(),
+                    20,
+                    vec![test_file_node("notes.txt", r"C:\docs\notes.txt", 20)],
+                ),
+                test_file_node("photo.jpg", r"C:\photo.jpg", 10),
+            ],
+        )];
+
+        let tree = FileTree::from_legacy_roots(42, &roots);
+        let root = tree.root_ids().next().expect("root should exist");
+        let child_ids = tree.child_ids(root).collect::<Vec<_>>();
+
+        assert_eq!(INVALID_NODE, u32::MAX);
+        assert_eq!(tree.volume_serial_number, 42);
+        assert_eq!(tree.nodes[root as usize].first_child, 1);
+        assert_eq!(child_ids, vec![1, 2]);
+        assert_eq!(
+            tree.children_of(root)
+                .unwrap()
+                .iter()
+                .map(|node| node.name.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["docs", "photo.jpg"]
+        );
+        assert_eq!(tree.build_path(3).as_deref(), Some(r"C:\docs\notes.txt"));
+
+        let file = tree.node(2).expect("file node should exist");
+        assert!(!file.is_dir());
+        assert!(!file.is_metadata());
+        assert!(file.parent_record_valid());
+        assert_eq!(file.size, 10);
+        assert_eq!(file.mft_record_number, u64::MAX);
+        assert_eq!(file.file_attributes, 0);
+        assert_eq!(file.safety.class(), crate::file_safety::SafetyClass::Normal);
+        assert_eq!(file.created_time, 0);
+        assert_eq!(file.modified_time, 0);
+        assert_eq!(file.accessed_time, 0);
+
+        let legacy = tree.to_legacy_roots();
+        assert_eq!(legacy[0].children[0].children[0].path, r"C:\docs\notes.txt");
+    }
+
+    #[test]
+    fn compact_file_tree_iterates_depth_first_without_recursion() {
+        let roots = vec![FileNode::synthetic_root(
+            "root".to_string(),
+            "root".to_string(),
+            3,
+            vec![
+                FileNode::synthetic_root(
+                    "a".to_string(),
+                    "root\\a".to_string(),
+                    2,
+                    vec![test_file_node("leaf.txt", "root\\a\\leaf.txt", 1)],
+                ),
+                test_file_node("b.txt", "root\\b.txt", 1),
+            ],
+        )];
+        let tree = FileTree::from_legacy_roots(7, &roots);
+        let names = tree
+            .iter_dfs(tree.root_ids())
+            .map(|(_, node)| node.name.as_ref())
+            .collect::<Vec<_>>();
+
+        assert_eq!(names, vec!["root", "a", "leaf.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn file_tree_set_exposes_cross_tree_root_refs() {
+        let empty = FileTree::new(0);
+        assert!(empty.nodes.is_empty());
+
+        let roots = vec![test_file_node("one.txt", r"C:\one.txt", 1)];
+        let tree = FileTree::from_legacy_roots(1, &roots);
+        let set = FileTreeSet::new(vec![tree]);
+
+        assert_eq!(
+            set.root_refs(),
+            vec![NodeRef {
+                tree_index: 0,
+                node_id: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn node_flags_pack_directory_metadata_and_parent_valid_bits() {
+        let flags = NodeFlags::from_facts(true, true, false);
+
+        assert_eq!(flags.bits(), NodeFlags::IS_DIR | NodeFlags::IS_METADATA);
+        assert!(flags.is_dir());
+        assert!(flags.is_metadata());
+        assert!(!flags.parent_record_valid());
+        assert_eq!(std::mem::size_of::<NodeFlags>(), 2);
+        assert!(
+            std::mem::size_of::<FileNodeCompact>() <= 80,
+            "FileNodeCompact should remain compact for million-node scans"
+        );
+    }
+
+    #[test]
+    fn zero_volume_serial_uses_drive_scoped_fallback() {
+        assert_eq!(volume_serial_or_fallback(123, 'c'), 123);
+        assert_eq!(volume_serial_or_fallback(0, 'c'), (1u64 << 63) | 'C' as u64);
+    }
+
+    #[test]
     fn file_tree_merges_drive_roots_and_excludes_metadata_by_default() {
         let engine = SearchEngine {
             drives: vec![DriveIndex {
                 drive: 'C',
+                volume_serial_number: 0xC0FFEE,
                 index: FileIndex::from_mft_records(vec![
                     dir_record(1, 1, "root"),
                     dir_record(2, 1, "docs"),
@@ -1147,10 +1910,53 @@ mod tests {
     }
 
     #[test]
+    fn compact_file_tree_for_drive_uses_volume_serial_and_excludes_metadata() {
+        let engine = SearchEngine {
+            drives: vec![DriveIndex {
+                drive: 'C',
+                volume_serial_number: 0xC0FFEE,
+                index: FileIndex::from_mft_records(vec![
+                    dir_record(5, 5, "."),
+                    dir_record(6, 5, "Users"),
+                    file_record(7, 6, "me.txt"),
+                    dir_record(8, 5, "$MFT"),
+                    file_record(9, 8, "$BITMAP"),
+                ]),
+            }],
+        };
+
+        let set = engine.file_tree_set();
+        let tree = &set.trees[0];
+        let root = set.root_refs()[0].node_id;
+
+        assert_eq!(tree.volume_serial_number, 0xC0FFEE);
+        assert_eq!(tree.build_path(root).as_deref(), Some("C:"));
+        assert_eq!(
+            tree.iter_dfs([root])
+                .map(|(_, node)| node.name.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["C:", "Users", "me.txt"]
+        );
+        assert_eq!(tree.child_ids(root).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(tree.node(1).unwrap().parent, root);
+    }
+
+    #[test]
+    fn compact_scan_entrypoint_is_available_without_invoking_disk_io() {
+        fn scan_paths_for_str(paths: &[&str]) -> Result<FileTreeSet, Error> {
+            SearchEngine::scan_paths_trees(paths)
+        }
+
+        let _scan_all: fn() -> Result<FileTreeSet, Error> = SearchEngine::scan_all_trees;
+        let _scan_paths: fn(&[&str]) -> Result<FileTreeSet, Error> = scan_paths_for_str;
+    }
+
+    #[test]
     fn file_tree_for_paths_matches_directory_alias_paths() {
         let engine = SearchEngine {
             drives: vec![DriveIndex {
                 drive: 'G',
+                volume_serial_number: 0x600D,
                 index: FileIndex::from_mft_records(vec![
                     dir_record(1, 1, ""),
                     dir_record(2, 1, "Games"),
@@ -1169,10 +1975,36 @@ mod tests {
     }
 
     #[test]
+    fn compact_file_tree_for_paths_keeps_visible_alias_path() {
+        let engine = SearchEngine {
+            drives: vec![DriveIndex {
+                drive: 'G',
+                volume_serial_number: 0x600D,
+                index: FileIndex::from_mft_records(vec![
+                    dir_record(1, 1, ""),
+                    dir_record(2, 1, "Games"),
+                    dir_record(2, 1, "TapTap"),
+                    file_record(3, 2, "game.exe"),
+                ]),
+            }],
+        };
+        let requested = SearchEngine::parse_requested_paths(&["G:\\TapTap"]).unwrap();
+
+        let set = engine.file_tree_set_for_requested_paths(&requested);
+        let tree = &set.trees[0];
+        let root = set.root_refs()[0].node_id;
+
+        assert_eq!(tree.volume_serial_number, 0x600D);
+        assert_eq!(tree.build_path(root).as_deref(), Some(r"G:\TapTap"));
+        assert_eq!(tree.build_path(1).as_deref(), Some(r"G:\TapTap\game.exe"));
+    }
+
+    #[test]
     fn file_tree_for_paths_labels_ntfs_drive_root() {
         let engine = SearchEngine {
             drives: vec![DriveIndex {
                 drive: 'C',
+                volume_serial_number: 0xC0FFEE,
                 index: FileIndex::from_mft_records(vec![
                     dir_record(5, 5, "."),
                     dir_record(6, 5, "Users"),
@@ -1188,10 +2020,10 @@ mod tests {
         assert_eq!(nodes[0].name, "C:");
         assert_eq!(nodes[0].path, "C:");
         assert_eq!(
-            nodes[0].safety.class,
+            nodes[0].safety.class(),
             crate::file_safety::SafetyClass::Normal
         );
-        assert!(nodes[0].safety.operation_policy.can_reveal_in_explorer);
+        assert!(nodes[0].safety.operation_policy().can_reveal_in_explorer);
         assert_eq!(nodes[0].children[0].path, r"C:\Users");
     }
 
@@ -1255,5 +2087,14 @@ mod tests {
             modified: 0,
             accessed: 0,
         }
+    }
+
+    fn test_file_node(name: &str, path: &str, size: u64) -> FileNode {
+        let mut node =
+            FileNode::synthetic_root(name.to_string(), path.to_string(), size, Vec::new());
+        node.is_dir = false;
+        node.file_attributes = 0;
+        node.safety = classify_file_node(&node);
+        node
     }
 }

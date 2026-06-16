@@ -16,7 +16,7 @@ use crate::flamegraph::{
     flame_graph_item_for_position, hovered_flame_graph_item_for_event,
     is_flame_graph_expand_gesture, is_flame_graph_open_gesture, paint_flame_graph,
 };
-use crate::ntfs::engine::{FileNode, SearchEngine};
+use crate::ntfs::engine::{FileNode, FileTree, FileTreeSet, NodeRef, SearchEngine};
 use crate::platform::windows::file_operation_gateway::{FileOperation, OperationGateway};
 use crate::search::SearchIndex;
 use crate::sunburst::{
@@ -25,12 +25,12 @@ use crate::sunburst::{
     sunburst_item_for_position,
 };
 use crate::treemap::{
-    HoverTooltipSnapshot, HoverTransition, LayoutCache, TREEMAP_BACKGROUND_COLOR,
+    HoverTooltipSnapshot, HoverTransition, ItemKey, LayoutCache, TREEMAP_BACKGROUND_COLOR,
     TREEMAP_SINGLE_CLICK_DELAY_MS, TREEMAP_TOOLTIP_DELAY_MS, TreemapConfig, TreemapDataset,
-    TreemapItem, aggregate_preview_label, build_visible_treemap_layout, collapse_expanded_path,
-    find_node_by_path, format_size, format_size_percent, hovered_item_for_event,
-    is_expandable_item, is_treemap_expand_gesture, is_treemap_open_gesture, item_for_position,
-    paint_treemap,
+    TreemapItem, aggregate_preview_label, build_visible_treemap_layout, collapse_expanded_item,
+    find_node_by_path, find_node_for_item, format_size, format_size_percent,
+    hovered_item_for_event, is_expandable_item, is_treemap_expand_gesture, is_treemap_open_gesture,
+    item_for_position, paint_treemap,
 };
 use crate::utils::breadcrumb_util::{
     BreadcrumbSegment, BreadcrumbTarget, aggregate_breadcrumb_label, breadcrumb_segments,
@@ -107,6 +107,97 @@ struct FileContextMenu {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperationKind {
+    View,
+    Search,
+}
+
+impl OperationKind {
+    fn label(self) -> &'static str {
+        match self {
+            OperationKind::View => "视图",
+            OperationKind::Search => "搜索",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OperationTiming {
+    kind: OperationKind,
+    elapsed: Duration,
+}
+
+#[derive(Clone)]
+struct DatasetBuildInput {
+    roots: Arc<Vec<FileNode>>,
+    current_path: Option<String>,
+    aggregate_chain: Vec<TreemapItem>,
+    config: TreemapConfig,
+}
+
+fn legacy_tree_set_from_roots(nodes: &[FileNode]) -> FileTreeSet {
+    if nodes.is_empty() {
+        FileTreeSet::default()
+    } else {
+        FileTreeSet::new(vec![FileTree::from_legacy_roots(0, nodes)])
+    }
+}
+
+#[cfg(test)]
+fn attach_node_refs_by_path(nodes: &mut [FileNode], materialized_nodes: &[FileNode]) {
+    let mut node_refs_by_path = HashMap::new();
+    collect_node_refs_by_path(materialized_nodes, &mut node_refs_by_path);
+    apply_node_refs_by_path(nodes, &node_refs_by_path);
+}
+
+#[cfg(test)]
+fn collect_node_refs_by_path(nodes: &[FileNode], output: &mut HashMap<String, NodeRef>) {
+    for node in nodes {
+        if let Some(node_ref) = node.node_ref {
+            output.insert(node.path.clone(), node_ref);
+        }
+        collect_node_refs_by_path(&node.children, output);
+    }
+}
+
+#[cfg(test)]
+fn apply_node_refs_by_path(nodes: &mut [FileNode], node_refs_by_path: &HashMap<String, NodeRef>) {
+    for node in nodes {
+        node.node_ref = node_refs_by_path.get(&node.path).copied();
+        apply_node_refs_by_path(&mut node.children, node_refs_by_path);
+    }
+}
+
+fn search_result_item_key(result: &SearchResult) -> ItemKey {
+    result
+        .node_ref
+        .map(ItemKey::Real)
+        .unwrap_or_else(|| ItemKey::Virtual(result.path.clone()))
+}
+
+fn find_node_for_file_tree_row<'a>(
+    roots: &'a [FileNode],
+    row: &FileTreeRow,
+) -> Option<&'a FileNode> {
+    row.node_ref
+        .and_then(|node_ref| {
+            roots
+                .iter()
+                .find_map(|root| find_node_ref_in_tree(root, node_ref))
+        })
+        .or_else(|| find_node_by_path(roots, &row.path))
+}
+
+fn find_node_ref_in_tree(node: &FileNode, node_ref: NodeRef) -> Option<&FileNode> {
+    if node.node_ref == Some(node_ref) {
+        return Some(node);
+    }
+    node.children
+        .iter()
+        .find_map(|child| find_node_ref_in_tree(child, node_ref))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileContextMenuAction {
     Open,
     ToggleExpansion,
@@ -135,6 +226,7 @@ pub struct MainView {
     scan_state: ScanState,
     pub(super) view_mode: ContentView,
     roots: Arc<Vec<FileNode>>,
+    trees: Arc<FileTreeSet>,
     filtered_roots: Arc<Vec<FileNode>>,
     classification_roots: Arc<Vec<FileNode>>,
     classification_roots_ready: bool,
@@ -144,12 +236,14 @@ pub struct MainView {
     file_location: ViewLocation,
     classification_location: ViewLocation,
     current_dataset: TreemapDataset,
-    hovered_key: Option<String>,
+    current_dataset_pending: bool,
+    dataset_build_generation: u64,
+    hovered_key: Option<ItemKey>,
     hovered_item: Option<TreemapItem>,
     hovered_position: Option<gpui::Point<gpui::Pixels>>,
     hovered_since: Option<Instant>,
     hover_transition: HoverTransition,
-    selected_treemap_key: Option<String>,
+    selected_treemap_key: Option<ItemKey>,
     layout_cache: Rc<RefCell<Option<LayoutCache>>>,
     sunburst_layout_cache: Rc<RefCell<Option<SunburstLayoutCache>>>,
     flame_graph_layout_cache: Rc<RefCell<Option<FlameGraphLayoutCache>>>,
@@ -162,7 +256,7 @@ pub struct MainView {
     file_tree_column_widths_initialized: bool,
     file_tree_sort: FileTreeSort,
     file_list_rows_cache: RefCell<Option<Arc<Vec<FileTreeRow>>>>,
-    expanded_paths: HashSet<String>,
+    expanded_node_refs: HashSet<NodeRef>,
     pub(super) active_title_menu: Option<TitleMenu>,
     file_context_menu: Option<FileContextMenu>,
     title_menu_button_bounds: HashMap<TitleMenu, Bounds<gpui::Pixels>>,
@@ -179,6 +273,7 @@ pub struct MainView {
     search_error: Option<String>,
     scan_started_at: Option<Instant>,
     last_scan_elapsed: Option<Duration>,
+    last_operation_elapsed: Option<OperationTiming>,
     config: TreemapConfig,
     show_treemap_legend: bool,
     search_query: String,
@@ -197,6 +292,7 @@ impl MainView {
             scan_state: ScanState::Empty,
             view_mode: ContentView::Treemap,
             roots: Arc::new(Vec::new()),
+            trees: Arc::new(FileTreeSet::default()),
             filtered_roots: Arc::new(Vec::new()),
             classification_roots: Arc::new(Vec::new()),
             classification_roots_ready: false,
@@ -206,6 +302,8 @@ impl MainView {
             file_location: ViewLocation::new(None),
             classification_location: ViewLocation::new(None),
             current_dataset: TreemapDataset::empty(),
+            current_dataset_pending: false,
+            dataset_build_generation: 0,
             hovered_key: None,
             hovered_item: None,
             hovered_position: None,
@@ -224,7 +322,7 @@ impl MainView {
             file_tree_column_widths_initialized: false,
             file_tree_sort: FileTreeSort::default(),
             file_list_rows_cache: RefCell::new(None),
-            expanded_paths: HashSet::new(),
+            expanded_node_refs: HashSet::new(),
             active_title_menu: None,
             file_context_menu: None,
             title_menu_button_bounds: HashMap::new(),
@@ -241,6 +339,7 @@ impl MainView {
             search_error: None,
             scan_started_at: None,
             last_scan_elapsed: None,
+            last_operation_elapsed: None,
             config: TreemapConfig::default(),
             show_treemap_legend: true,
             search_query: String::new(),
@@ -443,8 +542,8 @@ impl MainView {
 
         let scan_task = cx.background_spawn(async move {
             let started_at = Instant::now();
-            let result = SearchEngine::scan_paths(&[path_for_scan.as_str()]);
-            log_scan_timing("background scan_paths", started_at.elapsed());
+            let result = SearchEngine::scan_paths_trees(&[path_for_scan.as_str()]);
+            log_scan_timing("background scan_paths_trees", started_at.elapsed());
             result
         });
 
@@ -457,8 +556,8 @@ impl MainView {
                     }
 
                     match result {
-                        Ok(nodes) => {
-                            this.apply_scan_result(scan_target, nodes);
+                        Ok(trees) => {
+                            this.apply_scan_tree_result_deferred(scan_target, trees, cx);
                             this.schedule_search_index_build(cx);
                             this.schedule_view_data_build(this.view_mode, cx);
                         }
@@ -483,8 +582,8 @@ impl MainView {
 
         let scan_task = cx.background_spawn(async move {
             let started_at = Instant::now();
-            let result = SearchEngine::scan_all();
-            log_scan_timing("background scan_all", started_at.elapsed());
+            let result = SearchEngine::scan_all_trees();
+            log_scan_timing("background scan_all_trees", started_at.elapsed());
             result
         });
 
@@ -497,8 +596,8 @@ impl MainView {
                     }
 
                     match result {
-                        Ok(nodes) => {
-                            this.apply_scan_result(scan_target, nodes);
+                        Ok(trees) => {
+                            this.apply_scan_tree_result_deferred(scan_target, trees, cx);
                             this.schedule_search_index_build(cx);
                             this.schedule_view_data_build(this.view_mode, cx);
                         }
@@ -517,7 +616,9 @@ impl MainView {
         self.scan_state = ScanState::Scanning;
         self.scan_started_at = Some(Instant::now());
         self.last_scan_elapsed = None;
+        self.last_operation_elapsed = None;
         self.roots = Arc::new(Vec::new());
+        self.trees = Arc::new(FileTreeSet::default());
         self.filtered_roots = Arc::new(Vec::new());
         self.classification_roots = Arc::new(Vec::new());
         self.classification_roots_ready = false;
@@ -539,6 +640,7 @@ impl MainView {
         self.clear_file_list_rows_cache();
         self.reset_location_state();
         self.current_dataset = TreemapDataset::empty();
+        self.current_dataset_pending = false;
         self.file_context_menu = None;
         self.clear_expanded_state();
         self.clear_hover_state();
@@ -546,7 +648,36 @@ impl MainView {
         self.clear_layout_cache();
     }
 
-    fn apply_scan_result(&mut self, target: ScanTarget, nodes: Vec<FileNode>) {
+    #[cfg(test)]
+    fn apply_scan_result(&mut self, target: ScanTarget, mut nodes: Vec<FileNode>) {
+        let trees = legacy_tree_set_from_roots(&nodes);
+        attach_node_refs_by_path(&mut nodes, &trees.to_legacy_roots());
+        self.apply_scan_result_state(target, trees, nodes, true);
+    }
+
+    fn apply_scan_tree_result_deferred(
+        &mut self,
+        target: ScanTarget,
+        trees: FileTreeSet,
+        cx: &mut Context<Self>,
+    ) {
+        let started_at = Instant::now();
+        let nodes = trees.to_legacy_roots();
+        log_scan_timing(
+            "scan_tree legacy view materialization",
+            started_at.elapsed(),
+        );
+        self.apply_scan_result_state(target, trees, nodes, false);
+        self.schedule_current_dataset_build(OperationKind::View, cx);
+    }
+
+    fn apply_scan_result_state(
+        &mut self,
+        target: ScanTarget,
+        trees: FileTreeSet,
+        nodes: Vec<FileNode>,
+        rebuild_dataset_now: bool,
+    ) {
         let apply_started_at = Instant::now();
         let mut step_started_at = Instant::now();
 
@@ -562,6 +693,7 @@ impl MainView {
         self.file_tree_scroll_handle = UniformListScrollHandle::new();
         self.file_tree_column_widths_initialized = false;
         self.roots = Arc::new(nodes);
+        self.trees = Arc::new(trees);
         self.classification_roots = Arc::new(Vec::new());
         self.classification_roots_ready = false;
         self.classification_roots_preheating = false;
@@ -586,8 +718,21 @@ impl MainView {
         log_scan_timing("apply_scan_state", step_started_at.elapsed());
 
         step_started_at = Instant::now();
-        self.rebuild_current_dataset();
-        log_scan_timing("rebuild_current_dataset", step_started_at.elapsed());
+        if rebuild_dataset_now {
+            self.rebuild_current_dataset();
+            log_scan_timing("rebuild_current_dataset", step_started_at.elapsed());
+        } else if Self::view_uses_current_dataset(self.view_mode) && !self.roots.is_empty() {
+            self.dataset_build_generation = self.dataset_build_generation.wrapping_add(1);
+            self.current_dataset = TreemapDataset::empty();
+            self.current_dataset_pending = true;
+            self.clear_layout_cache();
+            log_scan_timing("defer rebuild_current_dataset", step_started_at.elapsed());
+        } else {
+            self.current_dataset = TreemapDataset::empty();
+            self.current_dataset_pending = false;
+            self.clear_layout_cache();
+            log_scan_timing("skip rebuild_current_dataset", step_started_at.elapsed());
+        }
         self.finish_scan_timer();
         log_scan_timing("apply_scan_result total", apply_started_at.elapsed());
         if let Some(elapsed) = self.last_scan_elapsed {
@@ -598,6 +743,7 @@ impl MainView {
     fn apply_scan_failure(&mut self, error: String) {
         self.scan_state = ScanState::Failed(error);
         self.roots = Arc::new(Vec::new());
+        self.trees = Arc::new(FileTreeSet::default());
         self.filtered_roots = Arc::new(Vec::new());
         self.classification_roots = Arc::new(Vec::new());
         self.classification_roots_ready = false;
@@ -619,6 +765,7 @@ impl MainView {
         self.clear_file_list_rows_cache();
         self.reset_location_state();
         self.current_dataset = TreemapDataset::empty();
+        self.current_dataset_pending = false;
         self.file_context_menu = None;
         self.clear_expanded_state();
         self.clear_hover_state();
@@ -635,8 +782,11 @@ impl MainView {
     }
 
     fn schedule_search_index_build(&mut self, cx: &mut Context<Self>) {
+        if self.trees.is_empty() && !self.roots.is_empty() {
+            self.trees = Arc::new(legacy_tree_set_from_roots(self.roots.as_slice()));
+        }
         if !matches!(self.scan_state, ScanState::Ready)
-            || self.roots.is_empty()
+            || self.trees.is_empty()
             || self.search_index.is_some()
             || self.search_index_pending
         {
@@ -645,10 +795,14 @@ impl MainView {
 
         self.search_index_pending = true;
         let generation = self.scan_generation;
-        let roots = Arc::clone(&self.roots);
+        let trees = Arc::clone(&self.trees);
         let entity = cx.entity().downgrade();
-        let task =
-            cx.background_spawn(async move { Arc::new(SearchIndex::build(roots.as_slice())) });
+        let task = cx.background_spawn(async move {
+            let started_at = Instant::now();
+            let index = Arc::new(SearchIndex::build_trees(trees));
+            log_scan_timing("background SearchIndex::build_trees", started_at.elapsed());
+            index
+        });
 
         cx.spawn(async move |_, cx| {
             let index = task.await;
@@ -670,9 +824,13 @@ impl MainView {
         .detach();
     }
 
+    #[cfg(test)]
     fn ensure_search_index_now(&mut self) -> Option<Arc<SearchIndex>> {
-        if self.search_index.is_none() && !self.roots.is_empty() {
-            self.search_index = Some(Arc::new(SearchIndex::build(self.roots.as_slice())));
+        if self.trees.is_empty() && !self.roots.is_empty() {
+            self.trees = Arc::new(legacy_tree_set_from_roots(self.roots.as_slice()));
+        }
+        if self.search_index.is_none() && !self.trees.is_empty() {
+            self.search_index = Some(Arc::new(SearchIndex::build_trees(Arc::clone(&self.trees))));
             self.search_index_pending = false;
         }
         self.search_index.clone()
@@ -731,7 +889,7 @@ impl MainView {
                             this.stored_location_for_view(this.view_mode),
                         );
                         this.apply_location_state(location);
-                        this.rebuild_current_dataset();
+                        this.schedule_current_dataset_build(OperationKind::View, cx);
                         cx.notify();
                     }
                 })
@@ -757,12 +915,13 @@ impl MainView {
         let task = cx.background_spawn(async move {
             let started_at = Instant::now();
             let stats = build_file_tree_stats(roots.as_slice());
-            log_scan_timing("background build_file_tree_stats", started_at.elapsed());
-            stats
+            let elapsed = started_at.elapsed();
+            log_scan_timing("background build_file_tree_stats", elapsed);
+            (stats, elapsed)
         });
 
         cx.spawn(async move |_, cx| {
-            let stats = task.await;
+            let (stats, elapsed) = task.await;
             entity
                 .update(cx, |this, cx| {
                     if this.scan_generation != generation {
@@ -773,12 +932,66 @@ impl MainView {
                     this.file_tree_stats_ready = true;
                     this.file_tree_stats_pending = false;
                     if this.view_mode == ContentView::FileTree {
+                        this.record_operation_elapsed(OperationKind::View, elapsed);
                         cx.notify();
                     }
                 })
                 .ok();
         })
         .detach();
+    }
+
+    fn schedule_current_dataset_build(
+        &mut self,
+        kind: OperationKind,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !matches!(self.scan_state, ScanState::Ready)
+            || !Self::view_uses_current_dataset(self.view_mode)
+            || !self.view_data_ready_for_current_dataset()
+        {
+            return false;
+        }
+
+        self.dataset_build_generation = self.dataset_build_generation.wrapping_add(1);
+        let dataset_generation = self.dataset_build_generation;
+        let scan_generation = self.scan_generation;
+        let input = self.current_dataset_build_input();
+        let entity = cx.entity().downgrade();
+
+        self.current_dataset = TreemapDataset::empty();
+        self.current_dataset_pending = true;
+        self.clear_layout_cache();
+
+        let task = cx.background_spawn(async move {
+            let started_at = Instant::now();
+            let dataset = build_current_dataset(input);
+            let elapsed = started_at.elapsed();
+            log_scan_timing("background rebuild_current_dataset", elapsed);
+            (dataset, elapsed)
+        });
+
+        cx.spawn(async move |_, cx| {
+            let (dataset, elapsed) = task.await;
+            entity
+                .update(cx, |this, cx| {
+                    if this.scan_generation != scan_generation
+                        || this.dataset_build_generation != dataset_generation
+                    {
+                        return;
+                    }
+
+                    this.current_dataset = dataset;
+                    this.current_dataset_pending = false;
+                    this.record_operation_elapsed(kind, elapsed);
+                    this.clear_layout_cache();
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
+
+        true
     }
 
     fn initial_current_path(&self, roots: &[FileNode]) -> Option<String> {
@@ -955,24 +1168,44 @@ impl MainView {
     }
 
     pub(crate) fn go_to_next_search_result(&mut self, cx: &mut Context<Self>) {
-        self.refresh_search_indexes_now();
+        if !self.search_results_ready_for_navigation(cx) {
+            return;
+        }
         if self.step_search_result(1) {
             self.locate_active_search_result(cx);
         }
     }
 
     pub(crate) fn go_to_previous_search_result(&mut self, cx: &mut Context<Self>) {
-        self.refresh_search_indexes_now();
+        if !self.search_results_ready_for_navigation(cx) {
+            return;
+        }
         if self.step_search_result(-1) {
             self.locate_active_search_result(cx);
         }
     }
 
     pub(crate) fn locate_active_search_result(&mut self, cx: &mut Context<Self>) {
-        self.refresh_search_indexes_now();
+        if !self.search_results_ready_for_navigation(cx) {
+            return;
+        }
         if self.locate_active_search_result_state() {
             cx.notify();
         }
+    }
+
+    fn search_results_ready_for_navigation(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.search_query_active() {
+            return true;
+        }
+
+        if self.search_index.is_none() || self.search_index_pending || self.search_refresh_pending {
+            self.schedule_search_refresh(cx);
+            cx.notify();
+            return false;
+        }
+
+        true
     }
 
     fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
@@ -1038,10 +1271,15 @@ impl MainView {
         let query = self.search_query.clone();
         let now = current_unix_time();
         let entity = cx.entity().downgrade();
-        let task = cx.background_spawn(async move { index.search(&query, now) });
+        let task = cx.background_spawn(async move {
+            let started_at = Instant::now();
+            let result = index.search(&query, now);
+            (result, started_at.elapsed())
+        });
 
         cx.spawn(async move |_, cx| {
-            let refresh = match task.await {
+            let (search_result, elapsed) = task.await;
+            let refresh = match search_result {
                 Ok(output) => SearchRefresh::from_output(output, Vec::new(), HashMap::new()),
                 Err(error) => SearchRefresh::from_error(error),
             };
@@ -1051,9 +1289,11 @@ impl MainView {
                         return;
                     }
 
-                    this.apply_search_refresh(refresh);
+                    this.apply_search_refresh_deferred(refresh, cx);
                     if this.search_filter_active() && this.search_error.is_none() {
                         this.begin_search_filter_refresh(generation, cx);
+                    } else {
+                        this.record_operation_elapsed(OperationKind::Search, elapsed);
                     }
                     cx.notify();
                 })
@@ -1062,6 +1302,7 @@ impl MainView {
         .detach();
     }
 
+    #[cfg(test)]
     fn refresh_search_indexes_now(&mut self) {
         let refresh = if let Some(index) = self.ensure_search_index_now() {
             SearchRefresh::build_with_index(
@@ -1086,16 +1327,19 @@ impl MainView {
         let query = self.search_query.clone();
         let now = current_unix_time();
         let entity = cx.entity().downgrade();
+        self.search_refresh_pending = true;
         let task = cx.background_spawn(async move {
-            index.matching_paths(&query, now).map(|paths| {
+            let started_at = Instant::now();
+            let result = index.matching_paths(&query, now).map(|paths| {
                 let filtered_roots = filter_nodes_by_paths(roots.as_slice(), &paths);
                 let filtered_file_tree_stats = build_file_tree_stats(&filtered_roots);
                 (filtered_roots, filtered_file_tree_stats)
-            })
+            });
+            (result, started_at.elapsed())
         });
 
         cx.spawn(async move |_, cx| {
-            let filter_result = task.await;
+            let (filter_result, elapsed) = task.await;
             entity
                 .update(cx, |this, cx| {
                     if this.search_generation != generation || !this.search_filter_active() {
@@ -1106,12 +1350,14 @@ impl MainView {
                         Ok((filtered_roots, filtered_file_tree_stats)) => {
                             this.filtered_roots = Arc::new(filtered_roots);
                             this.filtered_file_tree_stats = filtered_file_tree_stats;
-                            this.apply_search_view_state_change();
+                            this.apply_search_view_state_change_deferred(cx);
                         }
                         Err(error) => {
                             this.search_error = Some(error.to_string());
+                            this.search_refresh_pending = false;
                         }
                     }
+                    this.record_operation_elapsed(OperationKind::Search, elapsed);
                     cx.notify();
                 })
                 .ok();
@@ -1120,6 +1366,16 @@ impl MainView {
     }
 
     fn apply_search_refresh(&mut self, refresh: SearchRefresh) {
+        self.apply_search_refresh_inner(refresh, true);
+    }
+
+    fn apply_search_refresh_deferred(&mut self, refresh: SearchRefresh, cx: &mut Context<Self>) {
+        if self.apply_search_refresh_inner(refresh, false) {
+            self.schedule_current_dataset_build(OperationKind::Search, cx);
+        }
+    }
+
+    fn apply_search_refresh_inner(&mut self, refresh: SearchRefresh, rebuild_now: bool) -> bool {
         let had_filtered_view =
             !self.filtered_roots.is_empty() || !self.filtered_file_tree_stats.is_empty();
         self.clear_file_list_rows_cache();
@@ -1138,17 +1394,30 @@ impl MainView {
         if self.search_filter_active() && !refresh.filtered_roots.is_empty() {
             self.filtered_roots = Arc::new(refresh.filtered_roots);
             self.filtered_file_tree_stats = refresh.filtered_file_tree_stats;
-            self.apply_search_view_state_change();
+            self.apply_search_view_state_change_inner(rebuild_now)
         } else {
             self.filtered_roots = Arc::new(Vec::new());
             self.filtered_file_tree_stats.clear();
             if had_filtered_view {
-                self.apply_search_view_state_change();
+                self.apply_search_view_state_change_inner(rebuild_now)
+            } else {
+                false
             }
         }
     }
 
     fn apply_search_view_state_change(&mut self) {
+        self.apply_search_view_state_change_inner(true);
+    }
+
+    fn apply_search_view_state_change_deferred(&mut self, cx: &mut Context<Self>) {
+        self.search_refresh_pending = false;
+        if self.apply_search_view_state_change_inner(false) {
+            self.schedule_current_dataset_build(OperationKind::Search, cx);
+        }
+    }
+
+    fn apply_search_view_state_change_inner(&mut self, rebuild_now: bool) -> bool {
         self.clear_file_list_rows_cache();
         self.file_context_menu = None;
         self.cancel_pending_expand();
@@ -1156,7 +1425,20 @@ impl MainView {
         self.clear_treemap_selection_state();
         let location = self.sanitized_location_for_active_roots(self.current_location());
         self.apply_location_state(location);
-        self.rebuild_current_dataset();
+        if rebuild_now {
+            self.rebuild_current_dataset();
+            false
+        } else if Self::view_uses_current_dataset(self.view_mode) {
+            self.dataset_build_generation = self.dataset_build_generation.wrapping_add(1);
+            self.current_dataset = TreemapDataset::empty();
+            self.current_dataset_pending = true;
+            self.clear_layout_cache();
+            true
+        } else {
+            self.dataset_build_generation = self.dataset_build_generation.wrapping_add(1);
+            self.current_dataset_pending = false;
+            false
+        }
     }
 
     fn search_query_active(&self) -> bool {
@@ -1203,7 +1485,7 @@ impl MainView {
         let location = self.sanitized_location_for_active_roots(self.current_location());
         self.apply_location_state(location);
         self.expand_search_result_ancestors(&result);
-        self.selected_treemap_key = Some(result.path.clone());
+        self.selected_treemap_key = Some(search_result_item_key(&result));
         self.rebuild_current_dataset();
         true
     }
@@ -1214,11 +1496,8 @@ impl MainView {
     }
 
     fn expand_search_result_ancestors(&mut self, result: &SearchResult) {
-        for path in &result.ancestor_paths {
-            if path.trim().is_empty() || path.starts_with("classification://") {
-                continue;
-            }
-            self.expanded_paths.insert(path.clone());
+        for node_ref in &result.ancestor_node_refs {
+            self.expanded_node_refs.insert(*node_ref);
         }
     }
 
@@ -1232,6 +1511,7 @@ impl MainView {
         }
 
         self.schedule_view_data_build(view_mode, cx);
+        self.schedule_current_dataset_build(OperationKind::View, cx);
         cx.notify();
     }
 
@@ -1264,7 +1544,18 @@ impl MainView {
         self.cancel_pending_expand();
         self.clear_hover_state();
         self.clear_treemap_selection_state();
-        self.rebuild_current_dataset();
+        if ensure_data_now {
+            self.rebuild_current_dataset();
+        } else {
+            self.dataset_build_generation = self.dataset_build_generation.wrapping_add(1);
+            if Self::view_uses_current_dataset(view_mode) {
+                self.current_dataset = TreemapDataset::empty();
+                self.current_dataset_pending = true;
+                self.clear_layout_cache();
+            } else {
+                self.current_dataset_pending = false;
+            }
+        }
         true
     }
 
@@ -1356,7 +1647,7 @@ impl MainView {
     }
 
     fn validate_reveal_in_file_manager(&self, item: &TreemapItem) -> Result<(), ()> {
-        let Some(node) = find_node_by_path(self.active_roots(), &item.path) else {
+        let Some(node) = find_node_for_item(self.active_roots(), item) else {
             return Err(());
         };
         OperationGateway
@@ -1424,10 +1715,15 @@ impl MainView {
             return;
         }
 
-        if self.expanded_paths.contains(&item.path) {
-            self.collapse_expanded_path(&item.path);
+        let Some(node_ref) = item.node_ref else {
+            self.cancel_pending_expand();
+            return;
+        };
+
+        if self.expanded_node_refs.contains(&node_ref) {
+            self.collapse_expanded_item(item);
         } else {
-            self.expanded_paths.insert(item.path.clone());
+            self.expanded_node_refs.insert(node_ref);
         }
 
         self.clear_hover_state();
@@ -1435,12 +1731,14 @@ impl MainView {
         cx.notify();
     }
 
-    fn collapse_expanded_path(&mut self, path: &str) {
-        collapse_expanded_path(&mut self.expanded_paths, path);
+    fn collapse_expanded_item(&mut self, item: &TreemapItem) {
+        let roots = self.active_roots_arc();
+        collapse_expanded_item(roots.as_slice(), &mut self.expanded_node_refs, item);
         self.cancel_pending_expand();
     }
 
     fn rebuild_current_dataset(&mut self) {
+        self.dataset_build_generation = self.dataset_build_generation.wrapping_add(1);
         self.current_dataset = if let Some(aggregate) = self.aggregate_chain.last() {
             TreemapDataset::from_items(
                 aggregate.aggregate_items().iter().cloned(),
@@ -1449,17 +1747,12 @@ impl MainView {
         } else {
             TreemapDataset::from_nodes(self.current_nodes(), self.config)
         };
+        self.current_dataset_pending = false;
         self.clear_layout_cache();
     }
 
     fn aggregate_detail_dataset_config(&self, aggregate: &TreemapItem) -> TreemapConfig {
-        let mut config = self.config;
-        if aggregate_detail_has_size_cliff(aggregate, config) {
-            config.max_rects = config.aggregate_detail_item_limit.max(1);
-        } else {
-            config.preserve_all_items = true;
-        }
-        config
+        aggregate_detail_dataset_config_for(self.config, aggregate)
     }
 
     fn treemap_layout_config(&self) -> TreemapConfig {
@@ -1479,6 +1772,34 @@ impl MainView {
         }
 
         roots
+    }
+
+    fn current_dataset_build_input(&self) -> DatasetBuildInput {
+        DatasetBuildInput {
+            roots: self.active_roots_arc(),
+            current_path: self.current_path.clone(),
+            aggregate_chain: self.aggregate_chain.clone(),
+            config: self.config,
+        }
+    }
+
+    fn view_uses_current_dataset(view_mode: ContentView) -> bool {
+        matches!(
+            view_mode,
+            ContentView::Treemap
+                | ContentView::ClassificationTreemap
+                | ContentView::Sunburst
+                | ContentView::FlameGraph
+                | ContentView::IcicleChart
+        )
+    }
+
+    fn view_data_ready_for_current_dataset(&self) -> bool {
+        self.view_mode != ContentView::ClassificationTreemap || self.classification_roots_ready
+    }
+
+    fn record_operation_elapsed(&mut self, kind: OperationKind, elapsed: Duration) {
+        self.last_operation_elapsed = Some(OperationTiming { kind, elapsed });
     }
 
     fn active_roots_total_size(&self) -> u64 {
@@ -1521,7 +1842,7 @@ impl MainView {
         build_visible_file_tree_rows(
             self.file_tree_nodes(),
             self.active_file_tree_stats(),
-            &self.expanded_paths,
+            &self.expanded_node_refs,
             self.file_tree_sort,
         )
     }
@@ -1562,6 +1883,7 @@ impl MainView {
             .search_results
             .iter()
             .map(|result| FileTreeRow {
+                node_ref: result.node_ref,
                 name: result.name.clone(),
                 path: result.path.clone(),
                 size: result.size,
@@ -1620,7 +1942,7 @@ impl MainView {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        match file_tree_row_mouse_action(row, event, self.selected_treemap_key.as_deref()) {
+        match file_tree_row_mouse_action(row, event, self.selected_treemap_key.as_ref()) {
             FileTreeRowMouseAction::SelectOnly => {
                 let item = file_tree_row_hover_item(row);
                 self.select_treemap_item(&item, cx);
@@ -1635,7 +1957,7 @@ impl MainView {
                 self.navigate_to_location(ViewLocation::new(Some(row.path.clone())), cx);
             }
             FileTreeRowMouseAction::ToggleExpansion => {
-                self.schedule_file_tree_path_expansion(row.path.clone(), cx);
+                self.schedule_file_tree_row_expansion(row.clone(), cx);
             }
             FileTreeRowMouseAction::None => {
                 if event.button == MouseButton::Left {
@@ -1669,7 +1991,11 @@ impl MainView {
     }
 
     pub(crate) fn clear_file_tree_row_hover(&mut self, path: &str, cx: &mut Context<Self>) {
-        if self.hovered_key.as_deref() != Some(path) {
+        if self
+            .hovered_item
+            .as_ref()
+            .is_none_or(|item| item.path != path)
+        {
             return;
         }
 
@@ -1678,8 +2004,8 @@ impl MainView {
         }
     }
 
-    fn schedule_file_tree_path_expansion(&mut self, path: String, cx: &mut Context<Self>) {
-        if !self.is_file_tree_path_expandable(&path) {
+    fn schedule_file_tree_row_expansion(&mut self, row: FileTreeRow, cx: &mut Context<Self>) {
+        if !self.is_file_tree_row_expandable(&row) {
             self.cancel_pending_expand();
             return;
         }
@@ -1692,16 +2018,16 @@ impl MainView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.pending_expand_epoch == epoch && this.is_file_tree_path_expandable(&path) {
-                    this.toggle_file_tree_path(&path, cx);
+                if this.pending_expand_epoch == epoch && this.is_file_tree_row_expandable(&row) {
+                    this.toggle_file_tree_row(&row, cx);
                 }
             });
         })
         .detach();
     }
 
-    fn is_file_tree_path_expandable(&self, path: &str) -> bool {
-        find_node_by_path(self.active_roots(), path)
+    fn is_file_tree_row_expandable(&self, row: &FileTreeRow) -> bool {
+        find_node_for_file_tree_row(self.active_roots(), row)
             .is_some_and(|node| node.is_dir && !node.children.is_empty())
     }
 
@@ -1748,11 +2074,17 @@ impl MainView {
         cx.notify();
     }
 
-    fn toggle_file_tree_path(&mut self, path: &str, cx: &mut Context<Self>) {
-        if self.expanded_paths.contains(path) {
-            self.collapse_expanded_path(path);
+    fn toggle_file_tree_row(&mut self, row: &FileTreeRow, cx: &mut Context<Self>) {
+        let item = file_tree_row_hover_item(row);
+        let Some(node_ref) = row.node_ref else {
+            self.cancel_pending_expand();
+            return;
+        };
+
+        if self.expanded_node_refs.contains(&node_ref) {
+            self.collapse_expanded_item(&item);
         } else {
-            self.expanded_paths.insert(path.to_string());
+            self.expanded_node_refs.insert(node_ref);
         }
 
         self.cancel_pending_expand();
@@ -1772,7 +2104,7 @@ impl MainView {
     }
 
     fn clear_expanded_state(&mut self) {
-        self.expanded_paths.clear();
+        self.expanded_node_refs.clear();
         self.cancel_pending_expand();
     }
 
@@ -1781,7 +2113,7 @@ impl MainView {
     }
 
     fn select_treemap_item(&mut self, item: &TreemapItem, cx: &mut Context<Self>) {
-        let next_key = Some(item.key.clone());
+        let next_key = Some(item.item_key());
         let selection_changed = self.selected_treemap_key != next_key;
         self.selected_treemap_key = next_key;
         let menu_changed = self.file_context_menu.take().is_some();
@@ -1802,10 +2134,10 @@ impl MainView {
     }
 
     fn treemap_single_click_action(
-        selected_key: Option<&str>,
+        selected_key: Option<&ItemKey>,
         item: &TreemapItem,
     ) -> TreemapSingleClickAction {
-        if selected_key == Some(item.key.as_str()) {
+        if selected_key == Some(&item.item_key()) {
             TreemapSingleClickAction::ExpandSelected
         } else {
             TreemapSingleClickAction::SelectOnly
@@ -1843,7 +2175,7 @@ impl MainView {
         position: Option<gpui::Point<gpui::Pixels>>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let next_key = hovered.as_ref().map(|item| item.key.clone());
+        let next_key = hovered.as_ref().map(TreemapItem::item_key);
         if self.hovered_key == next_key {
             let next_position = hovered.as_ref().and(position);
             if self.hovered_position == next_position {
@@ -1874,8 +2206,8 @@ impl MainView {
                     .clone()
                     .or_else(|| self.hovered_key.clone()),
             };
-            let from = match next_key.as_deref() {
-                Some(key) if self.hover_transition.visual_key.as_deref() == Some(key) => {
+            let from = match next_key.as_ref() {
+                Some(key) if self.hover_transition.visual_key.as_ref() == Some(key) => {
                     current_progress
                 }
                 Some(_) => 0.0,
@@ -1950,7 +2282,7 @@ impl MainView {
 
     fn interaction_hint_for_item(&self, item: &TreemapItem) -> Option<String> {
         if item.operation_policy.can_open || item.operation_policy.can_reveal_in_explorer {
-            let selected = self.selected_treemap_key.as_deref() == Some(item.key.as_str());
+            let selected = self.selected_treemap_key.as_ref() == Some(&item.item_key());
             let expandable = self.view_mode != ContentView::FileList
                 && is_expandable_item(self.active_roots(), item);
             let openable = self.view_mode != ContentView::FileList
@@ -2099,6 +2431,16 @@ impl MainView {
             .unwrap_or_else(|| "全部分类".to_string())
     }
 
+    fn current_view_loading_message(&self) -> &'static str {
+        match self.view_mode {
+            ContentView::ClassificationTreemap => "正在准备分类树图...",
+            ContentView::Sunburst => "正在准备旭日图...",
+            ContentView::FlameGraph => "正在准备火焰图...",
+            ContentView::IcicleChart => "正在准备冰柱图...",
+            _ => "正在准备视图...",
+        }
+    }
+
     pub(super) fn footer_status_items(&self) -> Vec<FooterStatusItem> {
         if let Some(item) = self.hovered_item.as_ref() {
             return self.hovered_footer_status_items(item);
@@ -2134,6 +2476,12 @@ impl MainView {
                 ];
                 if let Some(elapsed) = self.last_scan_elapsed {
                     items.push(FooterStatusItem::new("耗时", format_scan_elapsed(elapsed)));
+                }
+                if let Some(status) = self.operation_status_item() {
+                    items.push(status);
+                }
+                if let Some(timing) = self.operation_timing_status_item() {
+                    items.push(timing);
                 }
                 items.push(FooterStatusItem::new("选中项", self.selected_item_status()));
                 if let Some(search) = self.search_status_item() {
@@ -2187,12 +2535,49 @@ impl MainView {
         }
 
         items.push(FooterStatusItem::new("选中项", self.selected_item_status()));
+        if let Some(status) = self.operation_status_item() {
+            items.push(status);
+        }
+        if let Some(timing) = self.operation_timing_status_item() {
+            items.push(timing);
+        }
         if let Some(search) = self.search_status_item() {
             items.push(search);
         }
         items.push(FooterStatusItem::new("悬停项", status_item_name(item)));
         items.extend(variable_items);
         items
+    }
+
+    fn operation_status_item(&self) -> Option<FooterStatusItem> {
+        if self.current_dataset_pending
+            && Self::view_uses_current_dataset(self.view_mode)
+            && !self.roots.is_empty()
+        {
+            return Some(FooterStatusItem::new(
+                "状态",
+                self.current_view_loading_message(),
+            ));
+        }
+
+        if self.view_mode == ContentView::FileTree && self.file_tree_stats_pending {
+            return Some(FooterStatusItem::new("状态", "正在准备文件树..."));
+        }
+
+        None
+    }
+
+    fn operation_timing_status_item(&self) -> Option<FooterStatusItem> {
+        self.last_operation_elapsed.map(|timing| {
+            FooterStatusItem::new(
+                "操作耗时",
+                format!(
+                    "{} {}",
+                    timing.kind.label(),
+                    format_scan_elapsed(timing.elapsed)
+                ),
+            )
+        })
     }
 
     fn search_status_item(&self) -> Option<FooterStatusItem> {
@@ -2211,6 +2596,13 @@ impl MainView {
             return Some(FooterStatusItem::new(
                 "搜索",
                 format!("{}: 正在建立索引", self.search_query.trim()),
+            ));
+        }
+
+        if self.search_refresh_pending {
+            return Some(FooterStatusItem::new(
+                "搜索",
+                format!("{}: 正在搜索", self.search_query.trim()),
             ));
         }
 
@@ -2254,7 +2646,7 @@ impl MainView {
     }
 
     fn selected_treemap_item(&self) -> Option<&TreemapItem> {
-        let selected_key = self.selected_treemap_key.as_deref()?;
+        let selected_key = self.selected_treemap_key.as_ref()?;
         find_treemap_item_by_key(&self.current_dataset.items, selected_key)
     }
 
@@ -2263,8 +2655,8 @@ impl MainView {
             return None;
         }
 
-        let selected_key = self.selected_treemap_key.as_deref()?;
-        find_node_by_path(self.active_roots(), selected_key)
+        let selected_key = self.selected_treemap_key.as_ref()?;
+        find_node_by_item_key(self.active_roots(), selected_key)
             .map(TreemapItem::from_node)
             .map(|item| status_item_label(&item))
     }
@@ -2296,6 +2688,13 @@ impl MainView {
             {
                 empty_state("正在准备文件树...")
             }
+            ScanState::Ready
+                if self.current_dataset_pending
+                    && Self::view_uses_current_dataset(self.view_mode)
+                    && !self.roots.is_empty() =>
+            {
+                empty_state(self.current_view_loading_message())
+            }
             ScanState::Ready if self.view_mode == ContentView::FileTree => self.file_tree_view(cx),
             ScanState::Ready if self.view_mode == ContentView::FileList => self.file_list_view(cx),
             ScanState::Ready
@@ -2324,7 +2723,7 @@ impl MainView {
         let cache = Rc::clone(&self.layout_cache);
         let dataset = self.current_dataset.clone();
         let roots = self.active_roots_arc();
-        let expanded_paths = self.expanded_paths.clone();
+        let expanded_node_refs = self.expanded_node_refs.clone();
         let generation = self.scan_generation;
         let config = self.treemap_layout_config();
         let hover_transition = self.hover_transition.clone();
@@ -2356,7 +2755,7 @@ impl MainView {
                         let layout = build_visible_treemap_layout(
                             &dataset,
                             roots.as_slice(),
-                            &expanded_paths,
+                            &expanded_node_refs,
                             width,
                             height,
                             config,
@@ -2374,7 +2773,7 @@ impl MainView {
                             &layout,
                             bounds,
                             &hover_transition,
-                            selected_treemap_key.as_deref(),
+                            selected_treemap_key.as_ref(),
                             hover_tooltip.as_ref(),
                             show_legend,
                             window,
@@ -2444,8 +2843,8 @@ impl MainView {
                                 event.position.y,
                             ) {
                                 if is_treemap_open_gesture(event, bounds) {
-                                    let item_was_selected = click_selected_treemap_key.as_deref()
-                                        == Some(item.key.as_str());
+                                    let item_was_selected = click_selected_treemap_key.as_ref()
+                                        == Some(&item.item_key());
                                     click_entity.update(cx, |this, cx| {
                                         this.cancel_pending_expand();
                                         if item_was_selected {
@@ -2456,7 +2855,7 @@ impl MainView {
                                     });
                                 } else {
                                     let action = MainView::treemap_single_click_action(
-                                        click_selected_treemap_key.as_deref(),
+                                        click_selected_treemap_key.as_ref(),
                                         &item,
                                     );
                                     click_entity.update(cx, |this, cx| match action {
@@ -2486,7 +2885,7 @@ impl MainView {
         let cache = Rc::clone(&self.sunburst_layout_cache);
         let dataset = self.current_dataset.clone();
         let roots = Arc::clone(&self.roots);
-        let expanded_paths = self.expanded_paths.clone();
+        let expanded_node_refs = self.expanded_node_refs.clone();
         let generation = self.scan_generation;
         let config = self.config;
         let hover_transition = self.hover_transition.clone();
@@ -2512,7 +2911,7 @@ impl MainView {
                     let layout = build_visible_sunburst_layout(
                         &dataset,
                         roots.as_slice(),
-                        &expanded_paths,
+                        &expanded_node_refs,
                         width,
                         height,
                         config,
@@ -2619,7 +3018,7 @@ impl MainView {
         let cache = Rc::clone(&self.flame_graph_layout_cache);
         let dataset = self.current_dataset.clone();
         let roots = Arc::clone(&self.roots);
-        let expanded_paths = self.expanded_paths.clone();
+        let expanded_node_refs = self.expanded_node_refs.clone();
         let generation = self.scan_generation;
         let config = self.config;
         let hover_transition = self.hover_transition.clone();
@@ -2645,7 +3044,7 @@ impl MainView {
                     let layout = build_visible_flame_graph_layout(
                         &dataset,
                         roots.as_slice(),
-                        &expanded_paths,
+                        &expanded_node_refs,
                         width,
                         height,
                         config,
@@ -2794,7 +3193,10 @@ impl MainView {
         let can_toggle = self.view_mode != ContentView::FileList
             && is_expandable_item(self.active_roots(), &menu.item)
             && menu.item.operation_policy.can_open;
-        let is_expanded = self.expanded_paths.contains(&menu.item.path);
+        let is_expanded = menu
+            .item
+            .node_ref
+            .is_some_and(|node_ref| self.expanded_node_refs.contains(&node_ref));
         let can_reveal = file_manager_path(&menu.item.path).is_some()
             && !menu.item.is_aggregate
             && menu.item.operation_policy.can_reveal_in_explorer;
@@ -2821,6 +3223,37 @@ impl MainView {
         )
         .with_priority(2)
     }
+}
+
+fn build_current_dataset(input: DatasetBuildInput) -> TreemapDataset {
+    if let Some(aggregate) = input.aggregate_chain.last() {
+        return TreemapDataset::from_items(
+            aggregate.aggregate_items().iter().cloned(),
+            aggregate_detail_dataset_config_for(input.config, aggregate),
+        );
+    }
+
+    let roots = input.roots.as_slice();
+    let nodes = if let Some(path) = input.current_path.as_deref() {
+        find_node_by_path(roots, path)
+            .map(|node| node.children.as_slice())
+            .unwrap_or(roots)
+    } else {
+        roots
+    };
+    TreemapDataset::from_nodes(nodes, input.config)
+}
+
+fn aggregate_detail_dataset_config_for(
+    mut config: TreemapConfig,
+    aggregate: &TreemapItem,
+) -> TreemapConfig {
+    if aggregate_detail_has_size_cliff(aggregate, config) {
+        config.max_rects = config.aggregate_detail_item_limit.max(1);
+    } else {
+        config.preserve_all_items = true;
+    }
+    config
 }
 
 fn aggregate_detail_has_size_cliff(aggregate: &TreemapItem, config: TreemapConfig) -> bool {
@@ -2864,9 +3297,12 @@ fn status_item_name(item: &TreemapItem) -> String {
     }
 }
 
-fn find_treemap_item_by_key<'a>(items: &'a [TreemapItem], key: &str) -> Option<&'a TreemapItem> {
+fn find_treemap_item_by_key<'a>(
+    items: &'a [TreemapItem],
+    key: &ItemKey,
+) -> Option<&'a TreemapItem> {
     for item in items {
-        if item.key == key {
+        if item.item_key() == *key {
             return Some(item);
         }
 
@@ -2876,6 +3312,15 @@ fn find_treemap_item_by_key<'a>(items: &'a [TreemapItem], key: &str) -> Option<&
     }
 
     None
+}
+
+fn find_node_by_item_key<'a>(roots: &'a [FileNode], key: &ItemKey) -> Option<&'a FileNode> {
+    match key {
+        ItemKey::Real(node_ref) => roots
+            .iter()
+            .find_map(|root| find_node_ref_in_tree(root, *node_ref)),
+        ItemKey::Virtual(path) => find_node_by_path(roots, path),
+    }
 }
 
 fn node_path_segments(nodes: &[FileNode], target_path: &str) -> Option<Vec<(String, String)>> {
@@ -3331,12 +3776,61 @@ mod tests {
             [TreemapItem::new(r"C:\root\a.bin", "a.bin", 1536)],
             view.config,
         );
-        view.selected_treemap_key = Some(r"C:\root\a.bin".to_string());
+        view.selected_treemap_key = Some(ItemKey::Virtual(r"C:\root\a.bin".to_string()));
 
         assert!(
             view.footer_status_items()
                 .contains(&FooterStatusItem::new("选中项", "a.bin (1.5 KB)"))
         );
+    }
+
+    #[test]
+    fn footer_status_reports_view_loading_and_operation_elapsed() {
+        let mut view = MainView::new();
+        view.scan_state = ScanState::Ready;
+        view.roots = Arc::new(vec![test_dir("root", r"C:\root", 100, Vec::new())]);
+        view.current_dataset_pending = true;
+        view.last_operation_elapsed = Some(OperationTiming {
+            kind: OperationKind::View,
+            elapsed: Duration::from_millis(42),
+        });
+
+        let items = view.footer_status_items();
+
+        assert!(items.contains(&FooterStatusItem::new("状态", "正在准备视图...")));
+        assert!(items.contains(&FooterStatusItem::new("操作耗时", "视图 42 ms")));
+    }
+
+    #[test]
+    fn search_status_reports_refresh_pending() {
+        let mut view = MainView::new();
+        view.search_query = "notes".to_string();
+        view.search_refresh_pending = true;
+
+        assert_eq!(
+            view.search_status_item(),
+            Some(FooterStatusItem::new("搜索", "notes: 正在搜索"))
+        );
+    }
+
+    #[test]
+    fn deferred_view_change_marks_dataset_pending_without_rebuilding() {
+        let mut view = MainView::new();
+        view.apply_scan_result(
+            ScanTarget::Folder(PathBuf::from(r"C:\root")),
+            vec![test_dir(
+                "root",
+                r"C:\root",
+                100,
+                vec![test_file("movie.mkv", r"C:\root\movie.mkv", 100)],
+            )],
+        );
+
+        assert_eq!(view.current_dataset.original_count, 1);
+        assert!(view.apply_content_view_state_deferred(ContentView::Sunburst));
+
+        assert!(view.current_dataset_pending);
+        assert_eq!(view.current_dataset.original_count, 0);
     }
 
     #[test]
@@ -3396,11 +3890,20 @@ mod tests {
 
         assert_eq!(view.current_path.as_deref(), Some(r"C:\root\docs"));
         assert_eq!(
-            view.selected_treemap_key.as_deref(),
-            Some(r"C:\root\docs\notes.txt")
+            view.selected_treemap_key,
+            Some(ItemKey::Real(node_ref_for_path(
+                view.roots.as_slice(),
+                r"C:\root\docs\notes.txt"
+            )))
         );
-        assert!(view.expanded_paths.contains(r"C:\root"));
-        assert!(view.expanded_paths.contains(r"C:\root\docs"));
+        assert!(
+            view.expanded_node_refs
+                .contains(&node_ref_for_path(view.roots.as_slice(), r"C:\root"))
+        );
+        assert!(
+            view.expanded_node_refs
+                .contains(&node_ref_for_path(view.roots.as_slice(), r"C:\root\docs"))
+        );
         assert_eq!(
             view.current_dataset
                 .items
@@ -3455,6 +3958,32 @@ mod tests {
         assert_eq!(view.current_dataset.original_count, 1);
         assert!(!view.classification_roots_ready);
         assert!(!view.file_tree_stats_ready);
+    }
+
+    #[test]
+    fn deferred_scan_result_enters_ready_with_dataset_loading() {
+        let mut view = MainView::new();
+        view.prepare_scan(ScanTarget::Folder(PathBuf::from(r"C:\root")));
+
+        let nodes = vec![test_dir(
+            "root",
+            r"C:\root",
+            100,
+            vec![test_file("movie.mkv", r"C:\root\movie.mkv", 100)],
+        )];
+        let trees = legacy_tree_set_from_roots(&nodes);
+        view.apply_scan_result_state(
+            ScanTarget::Folder(PathBuf::from(r"C:\root")),
+            trees,
+            nodes,
+            false,
+        );
+
+        assert!(matches!(view.scan_state, ScanState::Ready));
+        assert!(view.current_dataset_pending);
+        assert_eq!(view.current_dataset.original_count, 0);
+        assert_eq!(view.current_path.as_deref(), Some(r"C:\root"));
+        assert!(view.last_scan_elapsed.is_some());
     }
 
     #[test]
@@ -3545,13 +4074,13 @@ mod tests {
         let item = TreemapItem::new(r"C:\root\docs", "docs", 1);
 
         assert_eq!(
-            MainView::treemap_single_click_action(view.selected_treemap_key.as_deref(), &item),
+            MainView::treemap_single_click_action(view.selected_treemap_key.as_ref(), &item),
             TreemapSingleClickAction::SelectOnly
         );
 
-        view.selected_treemap_key = Some(item.key.clone());
+        view.selected_treemap_key = Some(item.item_key());
         assert_eq!(
-            MainView::treemap_single_click_action(view.selected_treemap_key.as_deref(), &item),
+            MainView::treemap_single_click_action(view.selected_treemap_key.as_ref(), &item),
             TreemapSingleClickAction::ExpandSelected
         );
     }
@@ -3610,7 +4139,7 @@ mod tests {
         let old_since = Instant::now();
         let restarted_since = old_since + Duration::from_millis(TREEMAP_TOOLTIP_DELAY_MS + 1);
         let mut view = MainView::new();
-        view.hovered_key = Some(item.key.clone());
+        view.hovered_key = Some(item.item_key());
         view.hovered_item = Some(item.clone());
         view.hovered_position = Some(position);
         view.hovered_since = Some(old_since);
@@ -3618,7 +4147,7 @@ mod tests {
 
         assert!(view.restart_hover_delay_at(restarted_since));
 
-        assert_eq!(view.hovered_key.as_deref(), Some(item.key.as_str()));
+        assert_eq!(view.hovered_key, Some(item.item_key()));
         assert_eq!(
             view.hovered_item.as_ref().map(|item| item.path.as_str()),
             Some(item.path.as_str())
@@ -3669,19 +4198,26 @@ mod tests {
     }
 
     #[test]
-    fn location_state_change_preserves_expanded_paths() {
+    fn location_state_change_preserves_expanded_node_refs() {
         let mut view = MainView::new();
         view.current_path = Some(r"C:\root".to_string());
-        view.expanded_paths =
-            HashSet::from([r"C:\root\docs".to_string(), r"C:\root\media".to_string()]);
+        let docs_ref = NodeRef {
+            tree_index: 0,
+            node_id: 1,
+        };
+        let media_ref = NodeRef {
+            tree_index: 0,
+            node_id: 2,
+        };
+        view.expanded_node_refs = HashSet::from([docs_ref, media_ref]);
 
         view.apply_location_state(ViewLocation::new(Some(r"C:\root\docs".to_string())));
 
         assert_eq!(view.current_path.as_deref(), Some(r"C:\root\docs"));
         assert!(view.aggregate_chain.is_empty());
         assert_eq!(
-            view.expanded_paths,
-            HashSet::from([r"C:\root\docs".to_string(), r"C:\root\media".to_string(),])
+            view.expanded_node_refs,
+            HashSet::from([docs_ref, media_ref])
         );
     }
 
@@ -3795,7 +4331,8 @@ mod tests {
                 ],
             )],
         );
-        view.expanded_paths.insert(r"C:\root\docs".to_string());
+        view.expanded_node_refs
+            .insert(node_ref_for_path(view.roots.as_slice(), r"C:\root\docs"));
 
         assert!(view.apply_content_view_state(ContentView::FileTree));
         let rows = view.visible_file_tree_rows();
@@ -4156,6 +4693,17 @@ mod tests {
         node.is_dir = false;
         node.file_attributes = 0;
         node
+    }
+
+    fn node_ref_for_path(nodes: &[FileNode], path: &str) -> NodeRef {
+        let mut stack: Vec<&FileNode> = nodes.iter().collect();
+        while let Some(node) = stack.pop() {
+            if node.path == path {
+                return node.node_ref.expect("test node should have a NodeRef");
+            }
+            stack.extend(node.children.iter());
+        }
+        panic!("missing test path {path}");
     }
 
     fn search_test_root() -> FileNode {

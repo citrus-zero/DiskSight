@@ -1,7 +1,7 @@
-use crate::ntfs::engine::FileNode;
+use crate::ntfs::engine::{FileNode, NodeRef};
 use crate::treemap::{
-    HoverTooltipSnapshot, HoverTransition, TreemapConfig, TreemapDataset, TreemapItem,
-    find_node_by_path, format_size,
+    HoverTooltipSnapshot, HoverTransition, ItemKey, TreemapConfig, TreemapDataset, TreemapItem,
+    find_node_for_item, format_size,
 };
 use gpui::{
     App, BorderStyle, Bounds, BoxShadow, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Path,
@@ -98,7 +98,7 @@ impl VisibleSunburstSegment {
 pub(crate) fn build_visible_sunburst_layout(
     dataset: &TreemapDataset,
     roots: &[FileNode],
-    expanded_paths: &HashSet<String>,
+    expanded_node_refs: &HashSet<NodeRef>,
     width: f32,
     height: f32,
     config: TreemapConfig,
@@ -137,7 +137,7 @@ pub(crate) fn build_visible_sunburst_layout(
         dataset.items.clone(),
         dataset.total_size,
         roots,
-        expanded_paths,
+        expanded_node_refs,
         config,
         SunburstBand {
             depth: 0,
@@ -177,7 +177,7 @@ fn append_sunburst_segments(
     items: Vec<TreemapItem>,
     parent_total: u64,
     roots: &[FileNode],
-    expanded_paths: &HashSet<String>,
+    expanded_node_refs: &HashSet<NodeRef>,
     config: TreemapConfig,
     band: SunburstBand,
     remaining_segments: &mut usize,
@@ -260,8 +260,8 @@ fn append_sunburst_segments(
         *remaining_segments = remaining_segments.saturating_sub(1);
 
         if band.depth + 1 < band.max_depth
-            && should_show_child_ring(&item, band.depth, band.parent_expanded, expanded_paths)
-            && let Some(node) = find_node_by_path(roots, &item.path)
+            && should_show_child_ring(&item, band.depth, band.parent_expanded, expanded_node_refs)
+            && let Some(node) = find_node_for_item(roots, &item)
             && node.children.iter().any(|child| child.size > 0)
         {
             let child_config = sunburst_child_config(config, *remaining_segments);
@@ -271,7 +271,7 @@ fn append_sunburst_segments(
                 child_dataset.items,
                 child_dataset.total_size,
                 roots,
-                expanded_paths,
+                expanded_node_refs,
                 config,
                 SunburstBand {
                     depth: band.depth + 1,
@@ -283,7 +283,9 @@ fn append_sunburst_segments(
                     center_x: band.center_x,
                     center_y: band.center_y,
                     parent_color_index: color_index,
-                    parent_expanded: expanded_paths.contains(&item.path),
+                    parent_expanded: item
+                        .node_ref
+                        .is_some_and(|node_ref| expanded_node_refs.contains(&node_ref)),
                 },
                 remaining_segments,
             );
@@ -378,11 +380,15 @@ fn should_show_child_ring(
     item: &TreemapItem,
     depth: usize,
     parent_expanded: bool,
-    expanded_paths: &HashSet<String>,
+    expanded_node_refs: &HashSet<NodeRef>,
 ) -> bool {
     !item.is_aggregate
         && item.is_dir
-        && (depth == 0 || parent_expanded || expanded_paths.contains(&item.path))
+        && (depth == 0
+            || parent_expanded
+            || item
+                .node_ref
+                .is_some_and(|node_ref| expanded_node_refs.contains(&node_ref)))
 }
 
 fn sunburst_label_can_paint(
@@ -486,7 +492,7 @@ pub(crate) fn paint_sunburst(
     cx: &mut App,
 ) {
     let now = Instant::now();
-    let hover_key = hover_transition.visual_key.as_deref();
+    let hover_key = hover_transition.visual_key.as_ref();
     let hover_progress = hover_transition.progress_at(now).clamp(0.0, 1.0);
     if hover_transition.is_animating(now) {
         window.request_animation_frame();
@@ -497,7 +503,7 @@ pub(crate) fn paint_sunburst(
         .unwrap_or_default();
     let hover_path_keys = hover_path
         .iter()
-        .map(|segment| segment.item.key.as_str())
+        .map(|segment| segment.item.item_key())
         .collect::<HashSet<_>>();
     let dim_progress = if hover_path.is_empty() {
         0.0
@@ -506,7 +512,7 @@ pub(crate) fn paint_sunburst(
     };
 
     for segment in &layout.segments {
-        if hover_path_keys.contains(segment.item.key.as_str()) {
+        if hover_path_keys.contains(&segment.item.item_key()) {
             continue;
         }
 
@@ -527,7 +533,7 @@ pub(crate) fn paint_sunburst(
     paint_sunburst_center(layout, canvas_bounds, center_label, window, cx);
 
     for segment in &layout.segments {
-        if segment.show_label && !hover_path_keys.contains(segment.item.key.as_str()) {
+        if segment.show_label && !hover_path_keys.contains(&segment.item.item_key()) {
             paint_sunburst_label(
                 segment,
                 layout,
@@ -541,7 +547,7 @@ pub(crate) fn paint_sunburst(
     }
 
     for segment in &layout.segments {
-        if segment.show_label && hover_path_keys.contains(segment.item.key.as_str()) {
+        if segment.show_label && hover_path_keys.contains(&segment.item.item_key()) {
             paint_sunburst_label(
                 segment,
                 layout,
@@ -561,17 +567,17 @@ pub(crate) fn paint_sunburst(
 
 fn sunburst_hover_path_segments<'a>(
     layout: &'a VisibleSunburstLayout,
-    hover_key: &str,
+    hover_key: &ItemKey,
 ) -> Option<Vec<&'a VisibleSunburstSegment>> {
     let hovered = layout
         .segments
         .iter()
-        .find(|segment| segment.item.key == hover_key)?;
+        .find(|segment| segment.item.item_key() == *hover_key)?;
     let mut path = layout
         .segments
         .iter()
         .filter(|segment| {
-            segment.item.key == hovered.item.key
+            segment.item.item_key() == hovered.item.item_key()
                 || (segment.item.is_dir
                     && segment.depth < hovered.depth
                     && segment_contains_segment(segment, hovered))
@@ -1164,7 +1170,7 @@ mod tests {
 
     #[test]
     fn sunburst_layout_shows_first_child_ring_by_default() {
-        let roots = vec![test_dir(
+        let roots = with_node_refs(vec![test_dir(
             "root",
             "root",
             300,
@@ -1177,7 +1183,7 @@ mod tests {
                 ),
                 test_file("loose.bin", "root\\loose.bin", 100),
             ],
-        )];
+        )]);
         let dataset = TreemapDataset::from_nodes(&roots[0].children, TreemapConfig::default());
 
         let layout = build_visible_sunburst_layout(
@@ -1204,8 +1210,8 @@ mod tests {
     }
 
     #[test]
-    fn sunburst_deeper_rings_follow_expanded_paths() {
-        let roots = vec![test_dir(
+    fn sunburst_deeper_rings_follow_expanded_node_refs() {
+        let roots = with_node_refs(vec![test_dir(
             "root",
             "root",
             500,
@@ -1220,7 +1226,7 @@ mod tests {
                     vec![test_file("leaf.txt", "root\\docs\\nested\\leaf.txt", 500)],
                 )],
             )],
-        )];
+        )]);
         let dataset = TreemapDataset::from_nodes(&roots[0].children, TreemapConfig::default());
 
         let collapsed = build_visible_sunburst_layout(
@@ -1238,11 +1244,11 @@ mod tests {
                 .any(|segment| segment.item.path == "root\\docs\\nested\\leaf.txt")
         );
 
-        let expanded_paths = HashSet::from(["root\\docs\\nested".to_string()]);
+        let expanded_node_refs = HashSet::from([node_ref_for_path(&roots, "root\\docs\\nested")]);
         let expanded = build_visible_sunburst_layout(
             &dataset,
             &roots,
-            &expanded_paths,
+            &expanded_node_refs,
             500.0,
             500.0,
             TreemapConfig::default(),
@@ -1257,7 +1263,7 @@ mod tests {
 
     #[test]
     fn sunburst_hit_test_prefers_deepest_segment() {
-        let roots = vec![test_dir(
+        let roots = with_node_refs(vec![test_dir(
             "root",
             "root",
             300,
@@ -1270,7 +1276,7 @@ mod tests {
                 ),
                 test_file("loose.bin", "root\\loose.bin", 100),
             ],
-        )];
+        )]);
         let dataset = TreemapDataset::from_nodes(&roots[0].children, TreemapConfig::default());
         let layout = build_visible_sunburst_layout(
             &dataset,
@@ -1298,7 +1304,7 @@ mod tests {
 
     #[test]
     fn sunburst_hover_path_includes_visible_ancestors() {
-        let roots = vec![test_dir(
+        let roots = with_node_refs(vec![test_dir(
             "root",
             "root",
             600,
@@ -1321,19 +1327,20 @@ mod tests {
                     vec![test_file("clip.mp4", "root\\media\\clip.mp4", 200)],
                 ),
             ],
-        )];
+        )]);
         let dataset = TreemapDataset::from_nodes(&roots[0].children, TreemapConfig::default());
-        let expanded_paths = HashSet::from(["root\\docs\\nested".to_string()]);
+        let expanded_node_refs = HashSet::from([node_ref_for_path(&roots, "root\\docs\\nested")]);
         let layout = build_visible_sunburst_layout(
             &dataset,
             &roots,
-            &expanded_paths,
+            &expanded_node_refs,
             500.0,
             500.0,
             TreemapConfig::default(),
         );
 
-        let path = sunburst_hover_path_segments(&layout, "root\\docs\\nested\\leaf.txt")
+        let hover_key = ItemKey::Real(node_ref_for_path(&roots, "root\\docs\\nested\\leaf.txt"));
+        let path = sunburst_hover_path_segments(&layout, &hover_key)
             .expect("leaf hover path should be visible")
             .into_iter()
             .map(|segment| segment.item.path.as_str())
@@ -1371,5 +1378,33 @@ mod tests {
             node.file_attributes = 0;
         }
         node
+    }
+
+    fn with_node_refs(mut nodes: Vec<FileNode>) -> Vec<FileNode> {
+        let mut next_node_id = 0;
+        assign_node_refs(&mut nodes, &mut next_node_id);
+        nodes
+    }
+
+    fn assign_node_refs(nodes: &mut [FileNode], next_node_id: &mut u32) {
+        for node in nodes {
+            node.node_ref = Some(NodeRef {
+                tree_index: 0,
+                node_id: *next_node_id,
+            });
+            *next_node_id += 1;
+            assign_node_refs(&mut node.children, next_node_id);
+        }
+    }
+
+    fn node_ref_for_path(nodes: &[FileNode], path: &str) -> NodeRef {
+        let mut stack: Vec<&FileNode> = nodes.iter().collect();
+        while let Some(node) = stack.pop() {
+            if node.path == path {
+                return node.node_ref.expect("test node should have a NodeRef");
+            }
+            stack.extend(node.children.iter());
+        }
+        panic!("missing test path {path}");
     }
 }

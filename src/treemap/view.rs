@@ -1,10 +1,10 @@
 use super::layout::{
-    TreemapBounds, TreemapConfig, TreemapDataset, TreemapItem, TreemapRect, TreemapSemanticClass,
-    layout_treemap,
+    ItemKey, TreemapBounds, TreemapConfig, TreemapDataset, TreemapItem, TreemapRect,
+    TreemapSemanticClass, layout_treemap,
 };
 use crate::file_classification::PrimaryClass;
 use crate::file_safety::safety_badge_text;
-use crate::ntfs::engine::FileNode;
+use crate::ntfs::engine::{FileNode, NodeRef};
 use gpui::{
     App, BorderStyle, Bounds, BoxShadow, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Rgba,
     SharedString, TextAlign, TextStyle, Window, point, px, rgb, size,
@@ -96,7 +96,7 @@ struct VisibleTreemapRect {
 
 #[derive(Debug, Clone)]
 pub(crate) struct HoverTransition {
-    pub(crate) visual_key: Option<String>,
+    pub(crate) visual_key: Option<ItemKey>,
     pub(crate) started_at: Instant,
     pub(crate) from: f32,
     pub(crate) to: f32,
@@ -180,10 +180,21 @@ pub(crate) fn find_node_by_path<'a>(nodes: &'a [FileNode], path: &str) -> Option
     None
 }
 
+pub(crate) fn find_node_by_ref(nodes: &[FileNode], node_ref: NodeRef) -> Option<&FileNode> {
+    let mut stack: Vec<&FileNode> = nodes.iter().collect();
+    while let Some(node) = stack.pop() {
+        if node.node_ref == Some(node_ref) {
+            return Some(node);
+        }
+        stack.extend(node.children.iter());
+    }
+    None
+}
+
 pub(crate) fn build_visible_treemap_layout(
     dataset: &TreemapDataset,
     roots: &[FileNode],
-    expanded_paths: &HashSet<String>,
+    expanded_node_refs: &HashSet<NodeRef>,
     width: f32,
     height: f32,
     config: TreemapConfig,
@@ -205,7 +216,7 @@ pub(crate) fn build_visible_treemap_layout(
         0.0,
         0.0,
         roots,
-        expanded_paths,
+        expanded_node_refs,
         config,
         0,
         None,
@@ -219,7 +230,7 @@ fn append_visible_treemap_rects(
     offset_x: f32,
     offset_y: f32,
     roots: &[FileNode],
-    expanded_paths: &HashSet<String>,
+    expanded_node_refs: &HashSet<NodeRef>,
     config: TreemapConfig,
     depth: usize,
     parent_color_index: Option<usize>,
@@ -242,7 +253,10 @@ fn append_visible_treemap_rects(
             content_bounds: None,
         };
 
-        if expanded_paths.contains(&rect.item.path)
+        if rect
+            .item
+            .node_ref
+            .is_some_and(|node_ref| expanded_node_refs.contains(&node_ref))
             && let Some(node) = expandable_node_for_item(roots, &rect.item)
             && let Some((header_bounds, content_bounds)) = expanded_item_regions(bounds)
         {
@@ -265,7 +279,7 @@ fn append_visible_treemap_rects(
                     content_bounds.x,
                     content_bounds.y,
                     roots,
-                    expanded_paths,
+                    expanded_node_refs,
                     config,
                     depth + 1,
                     color_index,
@@ -309,16 +323,48 @@ fn expandable_node_for_item<'a>(roots: &'a [FileNode], item: &TreemapItem) -> Op
         return None;
     }
 
-    let node = find_node_by_path(roots, &item.path)?;
+    let node = find_node_for_item(roots, item)?;
     node.children
         .iter()
         .any(|child| child.size > 0)
         .then_some(node)
 }
 
-pub(crate) fn collapse_expanded_path(expanded_paths: &mut HashSet<String>, path: &str) {
-    let descendant_prefix = format!("{path}\\");
-    expanded_paths.retain(|expanded| expanded != path && !expanded.starts_with(&descendant_prefix));
+pub(crate) fn find_node_for_item<'a>(
+    roots: &'a [FileNode],
+    item: &TreemapItem,
+) -> Option<&'a FileNode> {
+    item.node_ref
+        .and_then(|node_ref| find_node_by_ref(roots, node_ref))
+        .or_else(|| find_node_by_path(roots, &item.path))
+}
+
+pub(crate) fn collapse_expanded_item(
+    roots: &[FileNode],
+    expanded_node_refs: &mut HashSet<NodeRef>,
+    item: &TreemapItem,
+) {
+    let Some(item_ref) = item.node_ref else {
+        return;
+    };
+
+    let mut descendant_refs = HashSet::new();
+    if let Some(node) = find_node_for_item(roots, item) {
+        collect_descendant_node_refs(node, &mut descendant_refs);
+    }
+
+    expanded_node_refs
+        .retain(|expanded| expanded != &item_ref && !descendant_refs.contains(expanded));
+}
+
+fn collect_descendant_node_refs(node: &FileNode, output: &mut HashSet<NodeRef>) {
+    let mut stack: Vec<&FileNode> = node.children.iter().collect();
+    while let Some(child) = stack.pop() {
+        if let Some(node_ref) = child.node_ref {
+            output.insert(node_ref);
+        }
+        stack.extend(child.children.iter());
+    }
 }
 
 fn offset_bounds(bounds: TreemapBounds, offset_x: f32, offset_y: f32) -> TreemapBounds {
@@ -382,14 +428,14 @@ pub(crate) fn paint_treemap(
     layout: &VisibleTreemapLayout,
     canvas_bounds: Bounds<gpui::Pixels>,
     hover_transition: &HoverTransition,
-    selected_key: Option<&str>,
+    selected_key: Option<&ItemKey>,
     hover_tooltip: Option<&HoverTooltipSnapshot>,
     show_legend: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
     let now = Instant::now();
-    let hover_key = hover_transition.visual_key.as_deref();
+    let hover_key = hover_transition.visual_key.as_ref();
 
     paint_treemap_background(canvas_bounds, window);
 
@@ -398,17 +444,17 @@ pub(crate) fn paint_treemap(
     for rect in &layout.rects {
         paint_treemap_rect(rect, canvas_bounds, 0.0, window, cx);
 
-        let key = rect.item.key.as_str();
-        if hover_key == Some(key) {
+        let key = rect.item.item_key();
+        if hover_key == Some(&key) {
             hovered_rect = Some(rect);
         }
-        if selected_key == Some(key) {
+        if selected_key == Some(&key) {
             selected_rect = Some(rect);
         }
     }
 
     if let Some(rect) = hovered_rect
-        && selected_key != Some(rect.item.key.as_str())
+        && selected_key != Some(&rect.item.item_key())
         && let Some(border_width) = treemap_interaction_border_width(true, false)
     {
         paint_treemap_rect_outline(rect, canvas_bounds, border_width, window);
@@ -2079,7 +2125,7 @@ mod tests {
 
     #[test]
     fn expanded_directory_child_rects_stay_below_header_inside_parent() {
-        let roots = vec![test_dir(
+        let roots = with_node_refs(vec![test_dir(
             "root",
             "root",
             300,
@@ -2092,15 +2138,14 @@ mod tests {
                 ),
                 test_file("loose.bin", "root\\loose.bin", 100),
             ],
-        )];
+        )]);
         let dataset = TreemapDataset::from_nodes(&roots[0].children, TreemapConfig::default());
-        let mut expanded_paths = HashSet::new();
-        expanded_paths.insert("root\\docs".to_string());
+        let expanded_node_refs = HashSet::from([node_ref_for_path(&roots, "root\\docs")]);
 
         let layout = build_visible_treemap_layout(
             &dataset,
             &roots,
-            &expanded_paths,
+            &expanded_node_refs,
             400.0,
             240.0,
             TreemapConfig::default(),
@@ -2134,7 +2179,7 @@ mod tests {
 
     #[test]
     fn visible_hit_test_prefers_child_rects_but_keeps_header_on_parent() {
-        let roots = vec![test_dir(
+        let roots = with_node_refs(vec![test_dir(
             "root",
             "root",
             300,
@@ -2147,15 +2192,14 @@ mod tests {
                 ),
                 test_file("loose.bin", "root\\loose.bin", 100),
             ],
-        )];
+        )]);
         let dataset = TreemapDataset::from_nodes(&roots[0].children, TreemapConfig::default());
-        let mut expanded_paths = HashSet::new();
-        expanded_paths.insert("root\\docs".to_string());
+        let expanded_node_refs = HashSet::from([node_ref_for_path(&roots, "root\\docs")]);
 
         let layout = build_visible_treemap_layout(
             &dataset,
             &roots,
-            &expanded_paths,
+            &expanded_node_refs,
             400.0,
             240.0,
             TreemapConfig::default(),
@@ -2203,7 +2247,7 @@ mod tests {
             base_palette_index_for_item(&child_probe)
         );
 
-        let roots = vec![test_dir(
+        let roots = with_node_refs(vec![test_dir(
             "root",
             "root",
             300,
@@ -2221,15 +2265,14 @@ mod tests {
                 ),
                 test_file("loose.bin", "root\\loose.bin", 100),
             ],
-        )];
+        )]);
         let dataset = TreemapDataset::from_nodes(&roots[0].children, TreemapConfig::default());
-        let mut expanded_paths = HashSet::new();
-        expanded_paths.insert(parent_path.to_string());
+        let expanded_node_refs = HashSet::from([node_ref_for_path(&roots, parent_path)]);
 
         let layout = build_visible_treemap_layout(
             &dataset,
             &roots,
-            &expanded_paths,
+            &expanded_node_refs,
             400.0,
             240.0,
             TreemapConfig::default(),
@@ -2249,18 +2292,32 @@ mod tests {
     }
 
     #[test]
-    fn collapsing_expanded_path_removes_descendant_expansions() {
-        let mut expanded_paths = HashSet::from([
-            "root\\docs".to_string(),
-            "root\\docs\\nested".to_string(),
-            "root\\other".to_string(),
-        ]);
+    fn collapsing_expanded_node_ref_removes_descendant_expansions() {
+        let roots = with_node_refs(vec![test_dir(
+            "root",
+            "root",
+            3,
+            vec![
+                test_dir(
+                    "docs",
+                    "root\\docs",
+                    2,
+                    vec![test_dir("nested", "root\\docs\\nested", 1, Vec::new())],
+                ),
+                test_dir("other", "root\\other", 1, Vec::new()),
+            ],
+        )]);
+        let docs_ref = node_ref_for_path(&roots, "root\\docs");
+        let nested_ref = node_ref_for_path(&roots, "root\\docs\\nested");
+        let other_ref = node_ref_for_path(&roots, "root\\other");
+        let mut expanded_node_refs = HashSet::from([docs_ref, nested_ref, other_ref]);
+        let docs_item = TreemapItem::from_node(node_for_path(&roots, "root\\docs"));
 
-        collapse_expanded_path(&mut expanded_paths, "root\\docs");
+        collapse_expanded_item(&roots, &mut expanded_node_refs, &docs_item);
 
-        assert!(!expanded_paths.contains("root\\docs"));
-        assert!(!expanded_paths.contains("root\\docs\\nested"));
-        assert!(expanded_paths.contains("root\\other"));
+        assert!(!expanded_node_refs.contains(&docs_ref));
+        assert!(!expanded_node_refs.contains(&nested_ref));
+        assert!(expanded_node_refs.contains(&other_ref));
     }
 
     fn colliding_child_path(parent_path: &str) -> String {
@@ -2333,5 +2390,39 @@ mod tests {
             node.file_attributes = 0;
         }
         node
+    }
+
+    fn with_node_refs(mut nodes: Vec<FileNode>) -> Vec<FileNode> {
+        let mut next_node_id = 0;
+        assign_node_refs(&mut nodes, &mut next_node_id);
+        nodes
+    }
+
+    fn assign_node_refs(nodes: &mut [FileNode], next_node_id: &mut u32) {
+        for node in nodes {
+            node.node_ref = Some(NodeRef {
+                tree_index: 0,
+                node_id: *next_node_id,
+            });
+            *next_node_id += 1;
+            assign_node_refs(&mut node.children, next_node_id);
+        }
+    }
+
+    fn node_ref_for_path(nodes: &[FileNode], path: &str) -> NodeRef {
+        node_for_path(nodes, path)
+            .node_ref
+            .expect("test node should have a NodeRef")
+    }
+
+    fn node_for_path<'a>(nodes: &'a [FileNode], path: &str) -> &'a FileNode {
+        let mut stack: Vec<&FileNode> = nodes.iter().collect();
+        while let Some(node) = stack.pop() {
+            if node.path == path {
+                return node;
+            }
+            stack.extend(node.children.iter());
+        }
+        panic!("missing test path {path}");
     }
 }

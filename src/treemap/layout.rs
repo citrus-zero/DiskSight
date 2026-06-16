@@ -1,6 +1,6 @@
 use crate::file_classification::{PrimaryClass, classify_file};
 use crate::file_safety::{OperationPolicy, SafetyClass, policy_for};
-use crate::ntfs::engine::FileNode;
+use crate::ntfs::engine::{FileNode, NodeRef};
 
 const AGGREGATE_KEY: &str = "__treemap_other__";
 /// The default minimum visible side length for normal items.
@@ -51,6 +51,7 @@ impl Default for TreemapConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TreemapItem {
     pub key: String,
+    pub node_ref: Option<NodeRef>,
     pub name: String,
     pub path: String,
     pub size: u64,
@@ -58,14 +59,20 @@ pub struct TreemapItem {
     pub is_metadata: bool,
     pub safety_class: SafetyClass,
     pub operation_policy: OperationPolicy,
-    pub(crate) semantic_class: TreemapSemanticClass,
+    pub semantic_class: TreemapSemanticClass,
     pub is_aggregate: bool,
     pub aggregate_count: usize,
     aggregate_items: Vec<TreemapItem>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ItemKey {
+    Real(NodeRef),
+    Virtual(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum TreemapSemanticClass {
+pub enum TreemapSemanticClass {
     Aggregate,
     Metadata,
     Directory,
@@ -73,11 +80,16 @@ pub(crate) enum TreemapSemanticClass {
 }
 
 impl TreemapItem {
+    pub(crate) fn key_for_node_ref(node_ref: NodeRef) -> String {
+        format!("node:{}:{}", node_ref.tree_index, node_ref.node_id)
+    }
+
     pub fn new(key: impl Into<String>, name: impl Into<String>, size: u64) -> Self {
         let key = key.into();
         Self {
             path: key.clone(),
             key,
+            node_ref: None,
             name: name.into(),
             size,
             is_dir: false,
@@ -94,7 +106,11 @@ impl TreemapItem {
     pub fn from_node(node: &FileNode) -> Self {
         let semantic_class = semantic_class_for_node(node);
         Self {
-            key: node.path.clone(),
+            key: node
+                .node_ref
+                .map(Self::key_for_node_ref)
+                .unwrap_or_else(|| node.path.clone()),
+            node_ref: node.node_ref,
             name: if node.name.is_empty() {
                 node.path.clone()
             } else {
@@ -104,8 +120,8 @@ impl TreemapItem {
             size: node.size,
             is_dir: node.is_dir,
             is_metadata: node.is_metadata,
-            safety_class: node.safety.class,
-            operation_policy: node.safety.operation_policy,
+            safety_class: node.safety.class(),
+            operation_policy: node.safety.operation_policy(),
             semantic_class,
             is_aggregate: false,
             aggregate_count: 0,
@@ -113,7 +129,7 @@ impl TreemapItem {
         }
     }
 
-    pub(crate) fn aggregate(items: Vec<TreemapItem>) -> Self {
+    pub fn aggregate(items: Vec<TreemapItem>) -> Self {
         aggregate_item(items)
     }
 
@@ -121,9 +137,10 @@ impl TreemapItem {
         &self.aggregate_items
     }
 
-    pub(crate) fn hover_snapshot(&self) -> Self {
+    pub fn hover_snapshot(&self) -> Self {
         Self {
             key: self.key.clone(),
+            node_ref: self.node_ref,
             name: self.name.clone(),
             path: self.path.clone(),
             size: self.size,
@@ -141,6 +158,12 @@ impl TreemapItem {
                 .map(TreemapItem::hover_snapshot)
                 .collect(),
         }
+    }
+
+    pub fn item_key(&self) -> ItemKey {
+        self.node_ref
+            .map(ItemKey::Real)
+            .unwrap_or_else(|| ItemKey::Virtual(self.key.clone()))
     }
 }
 
@@ -580,6 +603,7 @@ fn aggregate_item(items: Vec<TreemapItem>) -> TreemapItem {
 
     TreemapItem {
         key: aggregate_key_for_items(&aggregate_items, size, count),
+        node_ref: None,
         name: format!("其他 {count} 项"),
         path: aggregate_parent_path(&aggregate_items),
         size,
@@ -595,7 +619,7 @@ fn aggregate_item(items: Vec<TreemapItem>) -> TreemapItem {
 }
 
 fn semantic_class_for_node(node: &FileNode) -> TreemapSemanticClass {
-    if node.is_metadata || node.safety.class == SafetyClass::NtfsMetadata {
+    if node.is_metadata || node.safety.class() == SafetyClass::NtfsMetadata {
         return TreemapSemanticClass::Metadata;
     }
 
@@ -861,12 +885,12 @@ fn layout_row(rects: &mut Vec<TreemapRect>, bounds: &mut TreemapBounds, row: &[W
 #[cfg(test)]
 mod tests {
     use super::{
-        TreemapBounds, TreemapConfig, TreemapDataset, TreemapItem, TreemapRect,
+        ItemKey, TreemapBounds, TreemapConfig, TreemapDataset, TreemapItem, TreemapRect,
         TreemapSemanticClass, aggregate_tail_nodes, assign_labels, layout_treemap,
         rendered_visible_short_side,
     };
     use crate::file_classification::PrimaryClass;
-    use crate::ntfs::engine::FileNode;
+    use crate::ntfs::engine::{FileNode, NodeRef};
 
     const MIN_RENDERABLE_RECT_SIDE: f32 = 6.0;
     const MIN_RENDERABLE_RECT_AREA: f32 = MIN_RENDERABLE_RECT_SIDE * MIN_RENDERABLE_RECT_SIDE;
@@ -893,6 +917,22 @@ mod tests {
             item.semantic_class,
             TreemapSemanticClass::Primary(PrimaryClass::Media)
         );
+    }
+
+    #[test]
+    fn treemap_item_uses_node_ref_as_real_identity_key() {
+        let node_ref = NodeRef {
+            tree_index: 7,
+            node_id: 42,
+        };
+        let mut node = test_node("movie.mkv", r"C:\media\movie.mkv", 100);
+        node.node_ref = Some(node_ref);
+
+        let item = TreemapItem::from_node(&node);
+
+        assert_eq!(item.key, TreemapItem::key_for_node_ref(node_ref));
+        assert_eq!(item.item_key(), ItemKey::Real(node_ref));
+        assert_eq!(item.path, r"C:\media\movie.mkv");
     }
 
     #[test]

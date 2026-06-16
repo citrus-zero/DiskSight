@@ -22,8 +22,15 @@ pub fn build_classification_index(nodes: &[FileNode]) -> ClassificationIndex {
     let mut by_usage = HashMap::new();
     let mut unknown_by_ext = HashMap::<String, UnknownExtensionStats>::new();
 
-    for node in nodes {
-        collect_node(node, &mut builder, &mut by_usage, &mut unknown_by_ext);
+    let mut stack: Vec<&FileNode> = nodes.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        collect_node(
+            node,
+            &mut builder,
+            &mut by_usage,
+            &mut unknown_by_ext,
+            &mut stack,
+        );
     }
 
     let mut unknown_extensions = unknown_by_ext.into_values().collect::<Vec<_>>();
@@ -41,24 +48,25 @@ pub fn build_classification_index(nodes: &[FileNode]) -> ClassificationIndex {
     }
 }
 
-fn collect_node(
-    node: &FileNode,
+fn collect_node<'a>(
+    node: &'a FileNode,
     builder: &mut BuilderNode,
     by_usage: &mut HashMap<UsageClass, CategoryStats>,
     unknown_by_ext: &mut HashMap<String, UnknownExtensionStats>,
+    stack: &mut Vec<&'a FileNode>,
 ) {
-    if node.is_metadata || node.safety.class == SafetyClass::InvalidOrOrphan {
+    if node.is_metadata || node.safety.class() == SafetyClass::InvalidOrOrphan {
         return;
     }
 
     if node.is_dir {
-        for child in &node.children {
-            collect_node(child, builder, by_usage, unknown_by_ext);
+        for child in node.children.iter().rev() {
+            stack.push(child);
         }
         return;
     }
 
-    if node.safety.class == SafetyClass::NtfsMetadata {
+    if node.safety.class() == SafetyClass::NtfsMetadata {
         return;
     }
 
@@ -192,18 +200,17 @@ impl BuilderNode {
 mod tests {
     use super::*;
     use crate::bench_support::{BenchConfig, BenchStats, elapsed_ms, synthetic_bench_dataset};
-    use crate::file_safety::{FileSafetyInfo, SafetyClass, SafetyReason, policy_for};
+    use crate::file_safety::{FileSafetyInfo, SafetyClass, SafetyReason};
     use std::time::Instant;
 
     #[test]
     fn classification_tree_aggregates_by_type_and_excludes_metadata() {
         let mut metadata = test_file(r"C:\$MFT", "$MFT", 100);
         metadata.is_metadata = true;
-        metadata.safety = FileSafetyInfo {
-            class: SafetyClass::NtfsMetadata,
-            reason: SafetyReason::ScannerMarkedMetadata,
-            operation_policy: policy_for(SafetyClass::NtfsMetadata),
-        };
+        metadata.safety = FileSafetyInfo::new(
+            SafetyClass::NtfsMetadata,
+            SafetyReason::ScannerMarkedMetadata,
+        );
 
         let index = build_classification_index(&[
             test_file(r"C:\img.png", "img.png", 40),
@@ -260,11 +267,8 @@ mod tests {
             42,
             vec![test_file(r"C:\notes.txt", "notes.txt", 42)],
         );
-        drive_root.safety = FileSafetyInfo {
-            class: SafetyClass::NtfsMetadata,
-            reason: SafetyReason::MftReservedRecord,
-            operation_policy: policy_for(SafetyClass::NtfsMetadata),
-        };
+        drive_root.safety =
+            FileSafetyInfo::new(SafetyClass::NtfsMetadata, SafetyReason::MftReservedRecord);
 
         let index = build_classification_index(&[drive_root]);
 

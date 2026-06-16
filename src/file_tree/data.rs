@@ -1,5 +1,5 @@
 use crate::file_safety::{OperationPolicy, SafetyClass};
-use crate::ntfs::engine::FileNode;
+use crate::ntfs::engine::{FileNode, NodeRef};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -87,6 +87,7 @@ pub(crate) struct FileTreeNodeStats {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FileTreeRow {
+    pub(crate) node_ref: Option<NodeRef>,
     pub(crate) name: String,
     pub(crate) path: String,
     pub(crate) size: u64,
@@ -108,8 +109,49 @@ pub(crate) struct FileTreeRow {
 
 pub(crate) fn build_file_tree_stats(nodes: &[FileNode]) -> HashMap<String, FileTreeNodeStats> {
     let mut stats = HashMap::new();
-    for node in nodes {
-        collect_node_stats(node, &mut stats);
+    let mut stack = Vec::with_capacity(nodes.len().max(1));
+    for node in nodes.iter().rev() {
+        stack.push((node, false));
+    }
+
+    while let Some((node, visited)) = stack.pop() {
+        if !visited {
+            stack.push((node, true));
+            for child in node.children.iter().rev() {
+                stack.push((child, false));
+            }
+            continue;
+        }
+
+        let mut node_stats = if node.is_dir {
+            FileTreeNodeStats::default()
+        } else {
+            FileTreeNodeStats {
+                items: 1,
+                files: 1,
+                folders: 0,
+            }
+        };
+
+        for child in &node.children {
+            if child.is_dir {
+                node_stats.items += 1;
+                node_stats.folders += 1;
+            }
+            node_stats += stats.get(&child.path).copied().unwrap_or_else(|| {
+                if child.is_dir {
+                    FileTreeNodeStats::default()
+                } else {
+                    FileTreeNodeStats {
+                        items: 1,
+                        files: 1,
+                        folders: 0,
+                    }
+                }
+            });
+        }
+
+        stats.insert(node.path.clone(), node_stats);
     }
     stats
 }
@@ -117,7 +159,7 @@ pub(crate) fn build_file_tree_stats(nodes: &[FileNode]) -> HashMap<String, FileT
 pub(crate) fn build_visible_file_tree_rows(
     nodes: &[FileNode],
     stats: &HashMap<String, FileTreeNodeStats>,
-    expanded_paths: &HashSet<String>,
+    expanded_node_refs: &HashSet<NodeRef>,
     sort: FileTreeSort,
 ) -> Vec<FileTreeRow> {
     let mut rows = Vec::new();
@@ -125,7 +167,7 @@ pub(crate) fn build_visible_file_tree_rows(
         &mut rows,
         nodes,
         stats,
-        expanded_paths,
+        expanded_node_refs,
         sort,
         total_size(nodes),
         0,
@@ -154,37 +196,11 @@ pub(crate) fn sort_file_tree_rows(rows: &mut [FileTreeRow], sort: FileTreeSort) 
     });
 }
 
-fn collect_node_stats(
-    node: &FileNode,
-    stats_by_path: &mut HashMap<String, FileTreeNodeStats>,
-) -> FileTreeNodeStats {
-    let mut stats = FileTreeNodeStats::default();
-
-    if !node.is_dir {
-        stats = FileTreeNodeStats {
-            items: 1,
-            files: 1,
-            folders: 0,
-        };
-    }
-
-    for child in &node.children {
-        if child.is_dir {
-            stats.items += 1;
-            stats.folders += 1;
-        }
-        stats += collect_node_stats(child, stats_by_path);
-    }
-
-    stats_by_path.insert(node.path.clone(), stats);
-    stats
-}
-
 fn append_visible_rows(
     rows: &mut Vec<FileTreeRow>,
     nodes: &[FileNode],
     stats: &HashMap<String, FileTreeNodeStats>,
-    expanded_paths: &HashSet<String>,
+    expanded_node_refs: &HashSet<NodeRef>,
     sort: FileTreeSort,
     parent_size: u64,
     depth: usize,
@@ -202,9 +218,13 @@ fn append_visible_rows(
             }
         });
         let has_children = node.is_dir && !node.children.is_empty();
-        let is_expanded = has_children && expanded_paths.contains(&node.path);
+        let is_expanded = has_children
+            && node
+                .node_ref
+                .is_some_and(|node_ref| expanded_node_refs.contains(&node_ref));
 
         rows.push(FileTreeRow {
+            node_ref: node.node_ref,
             name: display_name(node),
             path: node.path.clone(),
             size: node.size,
@@ -218,8 +238,8 @@ fn append_visible_rows(
             depth,
             is_dir: node.is_dir,
             is_metadata: node.is_metadata,
-            safety_class: node.safety.class,
-            operation_policy: node.safety.operation_policy,
+            safety_class: node.safety.class(),
+            operation_policy: node.safety.operation_policy(),
             has_children,
             is_expanded,
         });
@@ -229,7 +249,7 @@ fn append_visible_rows(
                 rows,
                 &node.children,
                 stats,
-                expanded_paths,
+                expanded_node_refs,
                 sort,
                 child_percent_parent_size(node),
                 depth + 1,
@@ -258,6 +278,7 @@ fn collect_flat_file_rows(node: &FileNode, rows: &mut Vec<FileTreeRow>) -> FileT
     };
 
     rows.push(FileTreeRow {
+        node_ref: node.node_ref,
         name: display_name(node),
         path: node.path.clone(),
         size: node.size,
@@ -271,8 +292,8 @@ fn collect_flat_file_rows(node: &FileNode, rows: &mut Vec<FileTreeRow>) -> FileT
         depth: 0,
         is_dir: node.is_dir,
         is_metadata: node.is_metadata,
-        safety_class: node.safety.class,
-        operation_policy: node.safety.operation_policy,
+        safety_class: node.safety.class(),
+        operation_policy: node.safety.operation_policy(),
         has_children: false,
         is_expanded: false,
     });
@@ -441,8 +462,8 @@ mod tests {
     }
 
     #[test]
-    fn visible_file_tree_rows_follow_expanded_paths_and_size_order() {
-        let nodes = vec![
+    fn visible_file_tree_rows_follow_expanded_node_refs_and_size_order() {
+        let nodes = with_node_refs(vec![
             test_file("movie.mkv", r"C:\root\movie.mkv", 30),
             test_dir(
                 "docs",
@@ -450,12 +471,16 @@ mod tests {
                 70,
                 vec![test_file("notes.txt", r"C:\root\docs\notes.txt", 40)],
             ),
-        ];
+        ]);
         let stats = build_file_tree_stats(&nodes);
-        let expanded_paths = HashSet::from([r"C:\root\docs".to_string()]);
+        let expanded_node_refs = HashSet::from([node_ref_for_path(&nodes, r"C:\root\docs")]);
 
-        let rows =
-            build_visible_file_tree_rows(&nodes, &stats, &expanded_paths, FileTreeSort::default());
+        let rows = build_visible_file_tree_rows(
+            &nodes,
+            &stats,
+            &expanded_node_refs,
+            FileTreeSort::default(),
+        );
 
         assert_eq!(
             rows.iter()
@@ -473,7 +498,7 @@ mod tests {
 
     #[test]
     fn visible_file_tree_rows_sort_by_name_ascending_per_level() {
-        let nodes = vec![
+        let nodes = with_node_refs(vec![
             test_file("movie.mkv", r"C:\root\movie.mkv", 30),
             test_dir(
                 "docs",
@@ -484,15 +509,15 @@ mod tests {
                     test_file("alpha.txt", r"C:\root\docs\alpha.txt", 1),
                 ],
             ),
-        ];
+        ]);
         let stats = build_file_tree_stats(&nodes);
-        let expanded_paths = HashSet::from([r"C:\root\docs".to_string()]);
+        let expanded_node_refs = HashSet::from([node_ref_for_path(&nodes, r"C:\root\docs")]);
         let sort = FileTreeSort {
             column: FileTreeColumn::Name,
             direction: FileTreeSortDirection::Ascending,
         };
 
-        let rows = build_visible_file_tree_rows(&nodes, &stats, &expanded_paths, sort);
+        let rows = build_visible_file_tree_rows(&nodes, &stats, &expanded_node_refs, sort);
 
         assert_eq!(
             rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
@@ -508,13 +533,13 @@ mod tests {
             test_file("middle.bin", r"C:\root\middle.bin", 200),
         ];
         let stats = build_file_tree_stats(&nodes);
-        let expanded_paths = HashSet::new();
+        let expanded_node_refs = HashSet::new();
         let sort = FileTreeSort {
             column: FileTreeColumn::Size,
             direction: FileTreeSortDirection::Ascending,
         };
 
-        let rows = build_visible_file_tree_rows(&nodes, &stats, &expanded_paths, sort);
+        let rows = build_visible_file_tree_rows(&nodes, &stats, &expanded_node_refs, sort);
 
         assert_eq!(
             rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
@@ -551,7 +576,7 @@ mod tests {
 
     #[test]
     fn visible_file_tree_rows_use_children_total_when_parent_size_is_too_small() {
-        let nodes = vec![test_dir(
+        let nodes = with_node_refs(vec![test_dir(
             "docs",
             r"C:\root\docs",
             1,
@@ -559,12 +584,16 @@ mod tests {
                 test_file("movie.mkv", r"C:\root\docs\movie.mkv", 60),
                 test_file("notes.txt", r"C:\root\docs\notes.txt", 40),
             ],
-        )];
+        )]);
         let stats = build_file_tree_stats(&nodes);
-        let expanded_paths = HashSet::from([r"C:\root\docs".to_string()]);
+        let expanded_node_refs = HashSet::from([node_ref_for_path(&nodes, r"C:\root\docs")]);
 
-        let rows =
-            build_visible_file_tree_rows(&nodes, &stats, &expanded_paths, FileTreeSort::default());
+        let rows = build_visible_file_tree_rows(
+            &nodes,
+            &stats,
+            &expanded_node_refs,
+            FileTreeSort::default(),
+        );
 
         assert_eq!(
             rows.iter()
@@ -631,5 +660,33 @@ mod tests {
         node.is_dir = false;
         node.file_attributes = 0;
         node
+    }
+
+    fn with_node_refs(mut nodes: Vec<FileNode>) -> Vec<FileNode> {
+        let mut next_node_id = 0;
+        assign_node_refs(&mut nodes, &mut next_node_id);
+        nodes
+    }
+
+    fn assign_node_refs(nodes: &mut [FileNode], next_node_id: &mut u32) {
+        for node in nodes {
+            node.node_ref = Some(NodeRef {
+                tree_index: 0,
+                node_id: *next_node_id,
+            });
+            *next_node_id += 1;
+            assign_node_refs(&mut node.children, next_node_id);
+        }
+    }
+
+    fn node_ref_for_path(nodes: &[FileNode], path: &str) -> NodeRef {
+        let mut stack: Vec<&FileNode> = nodes.iter().collect();
+        while let Some(node) = stack.pop() {
+            if node.path == path {
+                return node.node_ref.expect("test node should have a NodeRef");
+            }
+            stack.extend(node.children.iter());
+        }
+        panic!("missing test path {path}");
     }
 }

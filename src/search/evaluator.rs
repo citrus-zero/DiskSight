@@ -3,24 +3,24 @@ use super::index::SearchRecord;
 use crate::file_classification::{PrimaryClass, UsageClass};
 use crate::file_safety::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM};
 
-pub(crate) fn matches_query(expr: &Expr, record: &SearchRecord) -> bool {
+pub(crate) fn matches_query(expr: &Expr, record: &SearchRecord, path: &str) -> bool {
     match expr {
         Expr::True => true,
-        Expr::Term(term) => matches_term(term, record),
-        Expr::Not(expr) => !matches_query(expr, record),
-        Expr::And(exprs) => exprs.iter().all(|expr| matches_query(expr, record)),
-        Expr::Or(exprs) => exprs.iter().any(|expr| matches_query(expr, record)),
+        Expr::Term(term) => matches_term(term, record, path),
+        Expr::Not(expr) => !matches_query(expr, record, path),
+        Expr::And(exprs) => exprs.iter().all(|expr| matches_query(expr, record, path)),
+        Expr::Or(exprs) => exprs.iter().any(|expr| matches_query(expr, record, path)),
     }
 }
 
-pub(crate) fn matches_term(term: &Term, record: &SearchRecord) -> bool {
+pub(crate) fn matches_term(term: &Term, record: &SearchRecord, path: &str) -> bool {
     match term {
         Term::Keyword(value) => {
             contains_ci(&record.name, value)
-                || contains_ci(&record.path, value)
+                || contains_ci(path, value)
                 || eq_ci(&record.extension, normalize_ext(value).as_str())
         }
-        Term::Field { field, op, value } => matches_field(*field, *op, value, record),
+        Term::Field { field, op, value } => matches_field(*field, *op, value, record, path),
         Term::Compare { field, op, value } => matches_compare(*field, *op, value, record),
         Term::Range { field, start, end } => {
             matches_range(*field, start.as_ref(), end.as_ref(), record)
@@ -63,10 +63,22 @@ fn ascii_contains_ci(text: &[u8], needle: &[u8]) -> bool {
     })
 }
 
-fn matches_field(field: Field, op: MatchOp, value: &Value, record: &SearchRecord) -> bool {
+fn matches_field(
+    field: Field,
+    op: MatchOp,
+    value: &Value,
+    record: &SearchRecord,
+    path: &str,
+) -> bool {
     if let Value::StringList(values) = value {
         let matched = values.iter().any(|value| {
-            matches_field(field, MatchOp::Equals, &Value::Text(value.clone()), record)
+            matches_field(
+                field,
+                MatchOp::Equals,
+                &Value::Text(value.clone()),
+                record,
+                path,
+            )
         });
         return match op {
             MatchOp::NotEquals => !matched,
@@ -76,7 +88,7 @@ fn matches_field(field: Field, op: MatchOp, value: &Value, record: &SearchRecord
 
     let matched = match field {
         Field::Name => text_op(&record.name, op, value),
-        Field::Path => text_op(&record.path, op, value),
+        Field::Path => text_op(path, op, value),
         Field::Extension => ext_op(&record.extension, op, value),
         Field::Drive => drive_op(record.drive, op, value),
         Field::Category => class_op(record.primary, op, value),

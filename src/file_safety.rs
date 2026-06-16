@@ -16,6 +16,7 @@ pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
 pub const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x0000_2000;
 pub const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000;
 
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SafetyClass {
     Normal,
@@ -28,6 +29,7 @@ pub enum SafetyClass {
     UnknownUnsafe,
 }
 
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SafetyReason {
     NormalUserFile,
@@ -59,19 +61,58 @@ pub struct OperationPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackedSafety(u16);
+
+impl PackedSafety {
+    pub const fn new(class: SafetyClass, reason: SafetyReason) -> Self {
+        Self(((class as u16) << 8) | reason as u16)
+    }
+
+    pub fn class(self) -> SafetyClass {
+        safety_class_from_u8((self.0 >> 8) as u8)
+    }
+
+    pub fn reason(self) -> SafetyReason {
+        safety_reason_from_u8((self.0 & 0xff) as u8)
+    }
+
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    pub fn operation_policy(self) -> OperationPolicy {
+        policy_for(self.class())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileSafetyInfo {
-    pub class: SafetyClass,
-    pub reason: SafetyReason,
-    pub operation_policy: OperationPolicy,
+    pub packed: PackedSafety,
 }
 
 impl FileSafetyInfo {
     pub fn normal() -> Self {
         Self {
-            class: SafetyClass::Normal,
-            reason: SafetyReason::NormalUserFile,
-            operation_policy: policy_for(SafetyClass::Normal),
+            packed: PackedSafety::new(SafetyClass::Normal, SafetyReason::NormalUserFile),
         }
+    }
+
+    pub fn new(class: SafetyClass, reason: SafetyReason) -> Self {
+        Self {
+            packed: PackedSafety::new(class, reason),
+        }
+    }
+
+    pub fn class(self) -> SafetyClass {
+        self.packed.class()
+    }
+
+    pub fn reason(self) -> SafetyReason {
+        self.packed.reason()
+    }
+
+    pub fn operation_policy(self) -> OperationPolicy {
+        self.packed.operation_policy()
     }
 }
 
@@ -134,6 +175,41 @@ pub fn policy_for(class: SafetyClass) -> OperationPolicy {
     }
 }
 
+pub fn operation_policy_for(safety: PackedSafety) -> OperationPolicy {
+    safety.operation_policy()
+}
+
+fn safety_class_from_u8(value: u8) -> SafetyClass {
+    match value {
+        0 => SafetyClass::Normal,
+        1 => SafetyClass::SystemProtected,
+        2 => SafetyClass::NtfsMetadata,
+        3 => SafetyClass::ReparsePoint,
+        4 => SafetyClass::AccessDenied,
+        5 => SafetyClass::OfflineOrCloudPlaceholder,
+        6 => SafetyClass::InvalidOrOrphan,
+        _ => SafetyClass::UnknownUnsafe,
+    }
+}
+
+fn safety_reason_from_u8(value: u8) -> SafetyReason {
+    match value {
+        0 => SafetyReason::NormalUserFile,
+        1 => SafetyReason::MftReservedRecord,
+        2 => SafetyReason::ExplicitNtfsMetadataPath,
+        3 => SafetyReason::ScannerMarkedMetadata,
+        4 => SafetyReason::InvalidPath,
+        5 => SafetyReason::OrphanRecord,
+        6 => SafetyReason::DeletedMftRecord,
+        7 => SafetyReason::ReparsePoint,
+        8 => SafetyReason::OfflineOrCloudPlaceholder,
+        9 => SafetyReason::AccessDenied,
+        10 => SafetyReason::SystemAttribute,
+        11 => SafetyReason::ProtectedSystemPath,
+        _ => SafetyReason::UnknownUnsafe,
+    }
+}
+
 pub fn classify_file_node(node: &FileNode) -> FileSafetyInfo {
     classify_file_facts(FileSafetyFacts {
         path: &node.path,
@@ -189,11 +265,7 @@ pub fn classify_file_facts(facts: FileSafetyFacts<'_>) -> FileSafetyInfo {
         (SafetyClass::Normal, SafetyReason::NormalUserFile)
     };
 
-    FileSafetyInfo {
-        class,
-        reason,
-        operation_policy: policy_for(class),
-    }
+    FileSafetyInfo::new(class, reason)
 }
 
 pub fn has_attr(attrs: u32, attr: u32) -> bool {
@@ -376,9 +448,9 @@ mod tests {
             parent_record_valid: true,
         });
 
-        assert_eq!(info.class, SafetyClass::Normal);
-        assert!(info.operation_policy.can_open);
-        assert!(info.operation_policy.can_reveal_in_explorer);
+        assert_eq!(info.class(), SafetyClass::Normal);
+        assert!(info.operation_policy().can_open);
+        assert!(info.operation_policy().can_reveal_in_explorer);
 
         let label_only = classify_file_facts(FileSafetyFacts {
             path: "D:",
@@ -388,21 +460,29 @@ mod tests {
             parent_record_valid: true,
         });
 
-        assert_eq!(label_only.class, SafetyClass::Normal);
-        assert!(label_only.operation_policy.can_reveal_in_explorer);
+        assert_eq!(label_only.class(), SafetyClass::Normal);
+        assert!(label_only.operation_policy().can_reveal_in_explorer);
     }
 
     #[test]
     fn reparse_point_is_not_deletable() {
-        let info = FileSafetyInfo {
-            class: SafetyClass::ReparsePoint,
-            reason: SafetyReason::ReparsePoint,
-            operation_policy: policy_for(SafetyClass::ReparsePoint),
-        };
+        let info = FileSafetyInfo::new(SafetyClass::ReparsePoint, SafetyReason::ReparsePoint);
 
-        assert!(!info.operation_policy.can_delete_to_recycle_bin);
-        assert!(!info.operation_policy.can_move);
-        assert!(!info.operation_policy.can_copy);
+        assert!(!info.operation_policy().can_delete_to_recycle_bin);
+        assert!(!info.operation_policy().can_move);
+        assert!(!info.operation_policy().can_copy);
+    }
+
+    #[test]
+    fn packed_safety_round_trips_class_reason_and_policy() {
+        let safety = PackedSafety::new(SafetyClass::InvalidOrOrphan, SafetyReason::OrphanRecord);
+
+        assert_eq!(safety.raw(), 0x0605);
+        assert_eq!(safety.class(), SafetyClass::InvalidOrOrphan);
+        assert_eq!(safety.reason(), SafetyReason::OrphanRecord);
+        assert!(!operation_policy_for(safety).can_delete_to_recycle_bin);
+        assert_eq!(std::mem::size_of::<PackedSafety>(), 2);
+        assert_eq!(std::mem::size_of::<FileSafetyInfo>(), 2);
     }
 
     #[test]
